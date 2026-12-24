@@ -336,6 +336,12 @@ void MultiplexConsumer::HandleCXXStaticMemberVarInstantiation(VarDecl *VD) {
     Consumer->HandleCXXStaticMemberVarInstantiation(VD);
 }
 
+void MultiplexConsumer::HandleOpenACCRoutineReference(
+    const FunctionDecl *FD, const OpenACCRoutineDecl *RD) {
+  for (auto &Consumer : Consumers)
+    Consumer->HandleOpenACCRoutineReference(FD, RD);
+}
+
 void MultiplexConsumer::HandleInterestingDecl(DeclGroupRef D) {
   for (auto &Consumer : Consumers)
     Consumer->HandleInterestingDecl(D);
