@@ -52,6 +52,8 @@ using Moves = llvm::SmallVector<UseAfterMoveEvent, 1>;
 /// none for the whole variable.
 using MoveMap = llvm::SmallDenseMap<std::optional<unsigned>, Moves, 2>;
 
+using ReferenceStores = llvm::DenseMap<mlir::Value, mlir::Operation *>;
+
 /// What the analysis knows about the objects of a function at one point.
 struct State {
   /// The object that each reference slot, and each pointer loaded from one,
@@ -67,7 +69,7 @@ struct State {
   bool meet(const State &other);
   /// Forget the values defined in `op`: they do not exist after it, and the
   /// next iteration of a loop defines new ones.
-  void dropValuesOf(mlir::Operation *op);
+  void dropValuesOf(mlir::Operation *op, const ReferenceStores &stores);
 };
 
 } // namespace
@@ -115,7 +117,7 @@ bool State::meet(const State &other) {
   return changed;
 }
 
-void State::dropValuesOf(mlir::Operation *op) {
+void State::dropValuesOf(mlir::Operation *op, const ReferenceStores &stores) {
   auto isDefinedIn = [&](mlir::Value value) {
     return op->isAncestor(value.getParentRegion()->getParentOp());
   };
@@ -124,12 +126,8 @@ void State::dropValuesOf(mlir::Operation *op) {
       return true;
     // A reference declared inside the region can have its slot allocated
     // outside it. Its binding begins at its one store.
-    if (!entry.first.template getDefiningOp<cir::AllocaOp>())
-      return false;
-    return llvm::any_of(entry.first.getUsers(), [&](mlir::Operation *user) {
-      auto store = mlir::dyn_cast<cir::StoreOp>(user);
-      return store && store.getAddr() == entry.first && op->isAncestor(user);
-    });
+    mlir::Operation *store = stores.lookup(entry.first);
+    return store && op->isAncestor(store);
   });
   escaped.remove_if(isDefinedIn);
   moves.remove_if([&](const auto &entry) { return isDefinedIn(entry.first); });
@@ -166,6 +164,36 @@ static bool isReferenceSlot(cir::AllocaOp slot) {
     }
   }
   return stores == 1;
+}
+
+/// Whether `value` points to a record, as the address that a reference to a
+/// class is bound to does.
+static bool pointsToRecord(mlir::Value value) {
+  auto type = mlir::dyn_cast<cir::PointerType>(value.getType());
+  return type && mlir::isa<cir::RecordType>(type.getPointee());
+}
+
+/// The offset and the type of the base class subobject that `address` points
+/// to, if it points to one.
+static std::optional<std::pair<uint64_t, mlir::Type>>
+getBase(mlir::Value address) {
+  std::optional<std::pair<uint64_t, mlir::Type>> base;
+  while (auto op = address.getDefiningOp<cir::BaseClassAddrOp>()) {
+    base = {op.getOffset().getZExtValue() + (base ? base->first : 0),
+            base ? base->second : op.getType()};
+    address = op.getSrcAddr();
+  }
+  return base;
+}
+
+/// Whether `move` and `use` can involve the same part of an object. The
+/// whole object overlaps its base class subobjects, but two different base
+/// class subobjects don't overlap, as in the move constructor of a class with
+/// two base classes, even at the same offset, like an empty base class.
+static bool overlap(UseAfterMoveEvent move, UseAfterMoveEvent use) {
+  auto moved = getBase(move.call.getArgOperand(move.argument));
+  auto used = getBase(use.call.getArgOperand(use.argument));
+  return !moved || !used || moved == used;
 }
 
 /// Whether nothing reads the result of `call`. CIRGen keeps the value of a
@@ -273,13 +301,24 @@ private:
 
   Object identifyVariable(mlir::Value address) const;
   Object identify(mlir::Value address) const;
+  /// Add the values that the object at `address` is reached from to `roots`:
+  /// the variable that is or contains it, or the values that its address is
+  /// computed from, like the object of the call that returns it.
+  /// Return whether all roots are local.
+  bool collectRoots(mlir::Value address,
+                    llvm::SmallVectorImpl<mlir::Value> &roots) const;
+  /// Keep the binding of a loaded address until its last use in its block.
+  mlir::Operation *lastPointerUse(mlir::Value value);
+  /// Forget the moves from the objects named by a reference slot that `op`
+  /// can modify through an address with the same roots.
+  void forgetAliases(mlir::Operation &op);
 
   /// Drop the moves recorded for `object`, and for whatever overlaps it,
   /// because something may have written to it.
   void forget(Object object);
   /// Remember that the reference slot or loaded pointer `value` refers to
   /// `object`.
-  void bind(mlir::Value value, Object object);
+  void bind(mlir::Value value, Object object, cir::StoreOp store = {});
   /// The lifetime of the object at `address` ends: drop what is known about
   /// it, including the references bound to it.
   void retire(mlir::Value address);
@@ -297,6 +336,7 @@ private:
   /// to. A constructor can keep their addresses in the object it constructs,
   /// e.g. a stream that writes to a string.
   void useArguments(cir::CallOp call, unsigned first, bool keepsAddresses);
+  bool keepsResultAddress(mlir::Value address) const;
   void visitCall(cir::CallOp call);
   void visit(mlir::Operation &op);
 
@@ -312,8 +352,14 @@ private:
   bool reporting = true;
   /// The uses already reported, since a loop can follow them again.
   llvm::DenseSet<std::pair<mlir::Operation *, unsigned>> reported;
+  /// The roots of the objects named by each reference slot.
+  llvm::DenseMap<mlir::Value, llvm::SmallVector<mlir::Value, 2>> referentRoots;
   /// The operations followed so far, and how many to follow at most.
   unsigned steps = 0;
+  ReferenceStores referenceStores;
+  llvm::DenseMap<mlir::Value, mlir::Operation *> lastPointerUses;
+  llvm::DenseMap<mlir::Operation *, llvm::SmallVector<mlir::Value, 1>>
+      endBindings;
   static constexpr unsigned maxSteps = 1000000;
 };
 
@@ -328,6 +374,10 @@ Exit FunctionAnalysis::walk(mlir::Region &region) {
   // nothing reaches.
   for (mlir::Operation &op : region.front()) {
     Exit exit = walkOp(op);
+    auto expired = endBindings.find(&op);
+    if (expired != endBindings.end())
+      for (mlir::Value value : expired->second)
+        state.bindings.erase(value);
     if (exit != Exit::FallThrough || op.hasTrait<mlir::OpTrait::IsTerminator>())
       return exit;
   }
@@ -399,8 +449,8 @@ Exit FunctionAnalysis::visitBranches(mlir::Operation *op, mlir::Region &first,
   if (thenExit == Exit::Unknown || elseExit == Exit::Unknown)
     return skip(op, std::move(entry));
   // The values of the branches do not exist after `op`.
-  thenState.dropValuesOf(op);
-  state.dropValuesOf(op);
+  thenState.dropValuesOf(op, referenceStores);
+  state.dropValuesOf(op, referenceStores);
   if (thenExit == Exit::Ends)
     return elseExit;
   if (elseExit == Exit::Ends)
@@ -430,7 +480,7 @@ Exit FunctionAnalysis::visitLoop(cir::LoopOpInterface loop) {
   auto addExit = [&](State paths) {
     State saved = std::exchange(state, std::move(paths));
     if (finishIteration()) {
-      state.dropValuesOf(op);
+      state.dropValuesOf(op, referenceStores);
       join(exits, std::move(state));
     }
     state = std::move(saved);
@@ -479,7 +529,7 @@ Exit FunctionAnalysis::visitLoop(cir::LoopOpInterface loop) {
     if (!finishIteration())
       return std::nullopt;
     State next = std::move(state);
-    next.dropValuesOf(op);
+    next.dropValuesOf(op, referenceStores);
     // Without a visible initializer, assume the variable starts each
     // iteration in a new lifetime.
     next.moves.remove_if([](const auto &entry) {
@@ -529,6 +579,8 @@ Exit FunctionAnalysis::skip(mlir::Operation *op, State entry) {
 
 void FunctionAnalysis::havoc(mlir::Region &region, mlir::Operation *boundary) {
   region.walk([&](mlir::Operation *op) {
+    // Like the walk, forget what `op` can restore through another name.
+    forgetAliases(*op);
     for (mlir::Value operand : op->getOperands())
       if (!boundary->isAncestor(operand.getParentRegion()->getParentOp()))
         escape(operand);
@@ -553,6 +605,10 @@ Object FunctionAnalysis::identifyVariable(mlir::Value address) const {
 }
 
 Object FunctionAnalysis::identify(mlir::Value address) const {
+  // A base class subobject denotes its object, e.g. to call a member function
+  // that the class of the object inherits.
+  if (auto base = address.getDefiningOp<cir::BaseClassAddrOp>())
+    return identify(base.getSrcAddr());
   auto member = address.getDefiningOp<cir::GetMemberOp>();
   if (!member)
     return identifyVariable(address);
@@ -566,6 +622,104 @@ Object FunctionAnalysis::identify(mlir::Value address) const {
       record.getMemberKinds()[member.getIndex()] != cir::RecordMemberKind::Data)
     return {};
   return {object.variable, static_cast<unsigned>(member.getIndex())};
+}
+
+bool FunctionAnalysis::collectRoots(
+    mlir::Value address, llvm::SmallVectorImpl<mlir::Value> &roots) const {
+  if (Object object = identify(address)) {
+    auto it = referentRoots.find(object.address());
+    if (it == referentRoots.end())
+      roots.push_back(object.address());
+    else
+      llvm::append_range(roots, it->second);
+    return true;
+  }
+  mlir::Operation *op = address.getDefiningOp();
+  if (address.getDefiningOp<cir::AllocaOp>() ||
+      (!op &&
+       mlir::isa<cir::FuncOp>(address.getParentRegion()->getParentOp()))) {
+    roots.push_back(address);
+    return true;
+  }
+  if (!op || op->getNumRegions())
+    return false;
+
+  bool hasRoot = false, allLocal = true;
+  auto call = mlir::dyn_cast<cir::CallOp>(op);
+  const bool recordCallResult = call && pointsToRecord(address);
+  mlir::OperandRange operands =
+      call ? call.getArgOperands() : op->getOperands();
+  for (mlir::Value operand : operands) {
+    auto ptr = mlir::dyn_cast<cir::PointerType>(operand.getType());
+    if (!ptr)
+      continue;
+    // A plain scalar argument such as a string literal does not supply the
+    // storage for the record named by a call's result.
+    mlir::Type pointee = ptr.getPointee();
+    while (auto array = mlir::dyn_cast<cir::ArrayType>(pointee))
+      pointee = array.getElementType();
+    if (recordCallResult &&
+        mlir::isa<cir::IntType, cir::BoolType, cir::FPTypeInterface>(pointee))
+      continue;
+    hasRoot = true;
+    allLocal &= collectRoots(operand, roots);
+  }
+  return hasRoot && allLocal;
+}
+
+mlir::Operation *FunctionAnalysis::lastPointerUse(mlir::Value value) {
+  auto cached = lastPointerUses.find(value);
+  if (cached != lastPointerUses.end())
+    return cached->second;
+  mlir::Operation *last = value.getDefiningOp();
+  mlir::Block *block = last->getBlock();
+  auto include = [&](mlir::Operation *user) {
+    if (user)
+      user = block->findAncestorOpInBlock(*user);
+    if (!user)
+      return false;
+    if (last->isBeforeInBlock(user))
+      last = user;
+    return true;
+  };
+  for (mlir::Operation *user : value.getUsers()) {
+    if (!include(user))
+      return lastPointerUses[value] = nullptr;
+    // Root collection can follow a derived pointer back through its operands.
+    if (!user->getNumRegions())
+      for (mlir::Value result : user->getResults())
+        if (mlir::isa<cir::PointerType>(result.getType()) &&
+            !include(lastPointerUse(result)))
+          return lastPointerUses[value] = nullptr;
+  }
+  return lastPointerUses[value] = last;
+}
+
+void FunctionAnalysis::forgetAliases(mlir::Operation &op) {
+  // There is nothing to forget without a reference or a move.
+  if (referentRoots.empty() || state.moves.empty() ||
+      !mlir::isa<cir::CallOp, cir::StoreOp, cir::CopyOp, cir::SetBitfieldOp>(
+          op))
+    return;
+  for (mlir::Value operand : op.getOperands()) {
+    if (!mlir::isa<cir::PointerType>(operand.getType()))
+      continue;
+    Object object = identify(operand);
+    llvm::SmallVector<mlir::Value, 4> roots;
+    collectRoots(operand, roots);
+    for (mlir::Value root : roots)
+      if (Object alias = identify(root);
+          alias && (!object || alias.address() != object.address()))
+        forget(alias);
+    for (const auto &[slot, slotRoots] : referentRoots) {
+      Object referent{slot.getDefiningOp<cir::AllocaOp>(), std::nullopt};
+      if (!referent.overlaps(object) &&
+          llvm::any_of(roots, [&, &slotRoots = slotRoots](mlir::Value root) {
+            return llvm::is_contained(slotRoots, root);
+          }))
+        forget(referent);
+    }
+  }
 }
 
 void FunctionAnalysis::forget(Object object) {
@@ -585,9 +739,13 @@ void FunctionAnalysis::forget(Object object) {
     state.moves.erase(it);
 }
 
-void FunctionAnalysis::bind(mlir::Value value, Object object) {
-  if (object)
+void FunctionAnalysis::bind(mlir::Value value, Object object,
+                            cir::StoreOp store) {
+  if (object) {
     state.bindings[value] = object;
+    if (store)
+      referenceStores.try_emplace(value, store);
+  }
 }
 
 void FunctionAnalysis::retire(mlir::Value address) {
@@ -626,7 +784,15 @@ const Moves *FunctionAnalysis::findMoves(Object object) const {
 bool FunctionAnalysis::reportUse(Object object, UseAfterMoveEvent use,
                                  UseAfterMoveKind kind) {
   const Moves *moves = findMoves(object);
-  if (!moves)
+  if (!moves || !llvm::all_of(*moves, [&](const UseAfterMoveEvent &move) {
+        return overlap(move, use);
+      }))
+    return false;
+  if (kind == UseAfterMoveKind::Move &&
+      !getBase(use.call.getArgOperand(use.argument)) &&
+      llvm::all_of(*moves, [](UseAfterMoveEvent move) {
+        return getBase(move.call.getArgOperand(move.argument)).has_value();
+      }))
     return false;
   std::pair<mlir::Operation *, unsigned> key{use.call, use.argument};
   if (!reporting || reported.contains(key))
@@ -643,22 +809,23 @@ void FunctionAnalysis::recordMove(Object source, UseAfterMoveEvent move,
   forget(source);
   if (!state.escaped.contains(source.address()) &&
       !source.overlaps(destination))
-    state.moves[source.address()][source.memberIndex] = {{move}};
-}
-
-/// Whether `value` holds the address of an object of class type.
-static bool pointsToRecord(mlir::Value value) {
-  auto pointer = mlir::dyn_cast<cir::PointerType>(value.getType());
-  return pointer && mlir::isa<cir::RecordType>(pointer.getPointee());
+    state.moves[source.address()][source.memberIndex] = {move};
 }
 
 /// A returned address is kept if it escapes immediate access to the object.
-static bool keepsResultAddress(mlir::Value address) {
+bool FunctionAnalysis::keepsResultAddress(mlir::Value address) const {
   return llvm::any_of(address.getUsers(), [&](mlir::Operation *user) {
     if (auto call = mlir::dyn_cast<cir::CallOp>(user))
       return !llvm::is_contained(call.getArgOperands(), address);
     if (auto copy = mlir::dyn_cast<cir::CopyOp>(user))
       return copy.getSrc() != address || copy.getDst() == address;
+    if (auto store = mlir::dyn_cast<cir::StoreOp>(user)) {
+      llvm::SmallVector<mlir::Value, 2> roots;
+      return store.getValue() != address ||
+             address.getDefiningOp<cir::BaseClassAddrOp>() ||
+             !isReferenceSlot(store.getAddr().getDefiningOp<cir::AllocaOp>()) ||
+             !collectRoots(address, roots);
+    }
     if (mlir::isa<cir::GetMemberOp, cir::BaseClassAddrOp>(user))
       return keepsResultAddress(user->getResult(0));
     return !mlir::isa<cir::LoadOp>(user);
@@ -796,6 +963,7 @@ static bool hasOnlyLocalMemberAccesses(mlir::Value address,
 }
 
 void FunctionAnalysis::visit(mlir::Operation &op) {
+  forgetAliases(op);
   if (auto call = mlir::dyn_cast<cir::CallOp>(op)) {
     visitCall(call);
   } else if (mlir::isa<cir::LifetimeStartOp, cir::LifetimeEndOp>(op)) {
@@ -804,15 +972,41 @@ void FunctionAnalysis::visit(mlir::Operation &op) {
     retire(op.getOperand(0));
   } else if (auto store = mlir::dyn_cast<cir::StoreOp>(op)) {
     forget(identify(store.getAddr()));
-    if (isReferenceSlot(store.getAddr().getDefiningOp<cir::AllocaOp>()))
-      bind(store.getAddr(), identify(store.getValue()));
-    else
-      escape(store.getValue());
+    auto slot = store.getAddr().getDefiningOp<cir::AllocaOp>();
+    mlir::Value value = store.getValue();
+    // A reference to a base class subobject only denotes a part of the
+    // object, at an offset the binding does not keep.
+    if (!isReferenceSlot(slot) || value.getDefiningOp<cir::BaseClassAddrOp>()) {
+      escape(value);
+    } else if (Object object = identify(value)) {
+      bind(store.getAddr(), object, store);
+    } else if (pointsToRecord(value)) {
+      // A reference to an object that the analysis cannot name otherwise,
+      // like a reference parameter or the element of a range-based for loop,
+      // names it by its slot only if all its roots are local. CIRGen allocates
+      // the slot outside of a loop, and binding it again in the next iteration
+      // refers to another object.
+      Object referent{slot, std::nullopt};
+      forget(referent);
+      llvm::SmallVector<mlir::Value, 2> roots;
+      if (collectRoots(value, roots)) {
+        bind(store.getAddr(), referent, store);
+        referentRoots[store.getAddr()] = std::move(roots);
+      }
+    }
   } else if (auto load = mlir::dyn_cast<cir::LoadOp>(op)) {
     // Bind the loaded pointer now: the end of the reference slot does not
     // change the value it already loaded.
-    if (load.getAddr().getDefiningOp<cir::AllocaOp>())
-      bind(load.getResult(), state.bindings.lookup(load.getAddr()));
+    if (Object object = state.bindings.lookup(load.getAddr());
+        object && load.getAddr().getDefiningOp<cir::AllocaOp>()) {
+      mlir::Value result = load.getResult();
+      bind(result, object);
+      if (mlir::Operation *last = lastPointerUse(result)) {
+        auto &bindings = endBindings[last];
+        if (!llvm::is_contained(bindings, result))
+          bindings.push_back(result);
+      }
+    }
   } else if (auto copy = mlir::dyn_cast<cir::CopyOp>(op)) {
     // A trivial copy says nothing about the value category of its source.
     forget(identify(copy.getDst()));
@@ -842,9 +1036,10 @@ void FunctionAnalysis::visit(mlir::Operation &op) {
     if (!identify(member.getResult()) &&
         !hasOnlyLocalMemberAccesses(member.getResult(), canWriteBitfield))
       escape(member.getAddr());
-  } else if (!mlir::isa<cir::AllocaOp>(op)) {
-    // This includes casts and base class projections, even at offset zero:
-    // they never denote the same object as the whole variable.
+  } else if (!mlir::isa<cir::AllocaOp, cir::BaseClassAddrOp,
+                        cir::VTableGetVPtrOp>(op)) {
+    // This includes casts, even at offset zero: they never denote the same
+    // object as the whole variable.
     for (mlir::Value operand : op.getOperands())
       escape(operand);
   }
