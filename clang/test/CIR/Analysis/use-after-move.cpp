@@ -16,8 +16,8 @@
 // one.
 // CHECK: warning:
 
-// The test pass reports each copy of an object that was moved from on every
-// path to it as a warning at the copy, with a note at the move.
+// The test pass reports each use of an object that was moved from on every
+// path to it as a warning at the use, with a note at the move.
 
 #include "Inputs/std-move.h"
 
@@ -228,12 +228,12 @@ void trivial_type() {
   Trivial c(t);
 }
 
-// The callee could restore `s`, e.g. through a mutable member or a saved
-// pointer.
+// A call that receives the address of `s` uses it. It could also restore it,
+// e.g. through a mutable member.
 void passed_to_opaque_call() {
   Item s;
-  Item d(std::move(s));
-  observe(s);
+  Item d(std::move(s)); // expected-note {{moved from here}}
+  observe(s); // expected-warning {{use of a moved-from 's'}}
   Item c(s);
 }
 
