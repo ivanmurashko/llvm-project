@@ -110,13 +110,10 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
 
   cir::analyzeUseAfterMove(
       Generator.getModule(), [&](const cir::UseAfterMoveFinding &Finding) {
-        const auto *Move = dyn_cast_or_null<CXXConstructExpr>(
-            Generator.getSourceExpr(Finding.move));
         const auto *Copy = dyn_cast_or_null<CXXConstructExpr>(
             Generator.getSourceExpr(Finding.use));
-        if (!Move || !Copy || !Move->getConstructor()->isMoveConstructor() ||
-            !Copy->getConstructor()->isCopyConstructor() ||
-            Move->getNumArgs() != 1 || Copy->getNumArgs() != 1)
+        if (!Copy || !Copy->getConstructor()->isCopyConstructor() ||
+            Copy->getNumArgs() != 1)
           return false;
 
         // The findings in a function are reported one after the other. Only
@@ -129,25 +126,46 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
                   Generator.getDeclForMangledName(Function.getSymName())))
             Order.emplace(*FD);
         }
-        // The analysis knows the order in which CIRGen emitted the calls.
-        // Only report them if C++ sequences them in that order.
-        const unsigned MoveNumber = Order ? Order->lookup(Move) : 0;
-        if (!MoveNumber || MoveNumber >= Order->lookup(Copy))
+        if (!Order)
+          return false;
+        const Expr *CopyArg = Copy->getArg(0)->IgnoreParenImpCasts();
+        const SourceLocation CopyLoc = CopyArg->getExprLoc();
+        const unsigned CopyNumber = Order->lookup(Copy);
+        if (CopyLoc.isInvalid() || !CopyNumber)
           return false;
 
-        const Expr *MoveArg = Move->getArg(0)->IgnoreParenImpCasts();
-        const Expr *CopyArg = Copy->getArg(0)->IgnoreParenImpCasts();
-        const SourceLocation MoveLoc = MoveArg->getExprLoc();
-        const SourceLocation CopyLoc = CopyArg->getExprLoc();
-        if (CopyLoc.isInvalid())
-          return false;
-        // A macro whose body both moves and copies leaves nothing to fix at
-        // the place where it is used, unlike code passed to it as arguments.
-        if (SM.isMacroBodyExpansion(Move->getExprLoc()) &&
-            SM.isMacroBodyExpansion(Copy->getExprLoc()) &&
-            SM.getExpansionLoc(Move->getExprLoc()) ==
-                SM.getExpansionLoc(Copy->getExprLoc()))
-          return false;
+        // The analysis knows the order in which CIRGen emitted the calls.
+        // Only report them if C++ sequences each move before the copy.
+        struct Move {
+          unsigned Number;
+          const Expr *Arg;
+          bool InEarlierIteration;
+        };
+        SmallVector<Move, 1> Moves;
+        for (const cir::UseAfterMoveEvent &Event : Finding.moves) {
+          const auto *Construct = dyn_cast_or_null<CXXConstructExpr>(
+              Generator.getSourceExpr(Event.call));
+          if (!Construct || !Construct->getConstructor()->isMoveConstructor() ||
+              Construct->getNumArgs() != 1)
+            return false;
+          const unsigned MoveNumber = Order->lookup(Construct);
+          if (!MoveNumber || MoveNumber == CopyNumber)
+            return false;
+          const Expr *MoveArg = Construct->getArg(0)->IgnoreParenImpCasts();
+          // A macro whose body both moves and copies leaves nothing to fix at
+          // the place where it is used, unlike code passed to it as arguments.
+          if (SM.isMacroBodyExpansion(Construct->getExprLoc()) &&
+              SM.isMacroBodyExpansion(Copy->getExprLoc()) &&
+              SM.getExpansionLoc(Construct->getExprLoc()) ==
+                  SM.getExpansionLoc(Copy->getExprLoc()))
+            return false;
+          Moves.push_back(
+              {MoveNumber, MoveArg,
+               Event.fromEarlierIteration || MoveNumber > CopyNumber});
+        }
+        llvm::sort(Moves, [](const Move &A, const Move &B) {
+          return A.Number < B.Number;
+        });
         // The note can be in the main file even if the copy is in a system
         // header, and would then let the warning through.
         if (!Context.getOptions().SystemHeaders.value_or(false) &&
@@ -156,10 +174,15 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
 
         Context.diag(CheckName, CopyLoc, "copy of a moved-from object")
             << CopyArg->getSourceRange();
-        if (MoveLoc.isValid())
-          Context.diag(CheckName, MoveLoc, "object moved from here",
-                       DiagnosticIDs::Note)
-              << MoveArg->getSourceRange();
+        for (const Move &M : Moves)
+          if (M.Arg->getExprLoc().isValid())
+            Context.diag(CheckName, M.Arg->getExprLoc(),
+                         M.InEarlierIteration
+                             ? "object moved from here in an earlier "
+                               "iteration of the loop"
+                             : "object moved from here",
+                         DiagnosticIDs::Note)
+                << M.Arg->getSourceRange();
         return true;
       });
 }
