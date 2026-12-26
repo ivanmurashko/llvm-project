@@ -288,7 +288,7 @@ void empty_member() {
   Empty c(w.empty);
 }
 
-// Base class subobjects are not tracked.
+// A base class subobject denotes its object.
 struct Base {
   Base() noexcept;
   Base(const Base &);
@@ -300,8 +300,8 @@ struct Derived : Base {
 };
 void base_subobject() {
   Derived d;
-  Base b(std::move(d));
-  Base c(d);
+  Base b(std::move(d)); // expected-note {{moved from here}}
+  Base c(d); // expected-warning {{copy of a moved-from 'd'}}
 }
 
 void after_noreturn_call() {
