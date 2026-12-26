@@ -43,9 +43,9 @@ struct Object {
   }
 };
 
-/// The calls of move constructors that may have left an object moved-from:
-/// every path to the current point went through one of them, and nothing
-/// changed the object since.
+/// The moves that may have left an object moved-from: every path to the
+/// current point went through one of them, and nothing changed the object
+/// since.
 using Moves = llvm::SmallVector<UseAfterMoveEvent, 1>;
 
 /// The moves from a variable and its members, keyed by member index, with
@@ -97,9 +97,8 @@ bool State::meet(const State &other) {
       if (otherCalls == it->second.end())
         return changed = true;
       for (const UseAfterMoveEvent &move : otherCalls->second) {
-        auto sameCall = llvm::find_if(member.second, [&](const auto &event) {
-          return event.call == move.call;
-        });
+        auto sameCall = llvm::find_if(
+            member.second, [&](const auto &event) { return event == move; });
         if (sameCall == member.second.end()) {
           member.second.push_back(move);
           changed = true;
@@ -169,6 +168,22 @@ static bool isReferenceSlot(cir::AllocaOp slot) {
   return stores == 1;
 }
 
+/// Whether nothing reads the result of `call`. CIRGen keeps the value of a
+/// full-expression with cleanups in a temporary across the cleanups, even if
+/// the value is discarded.
+static bool isResultUnused(cir::CallOp call) {
+  return llvm::all_of(call->getUsers(), [&](mlir::Operation *user) {
+    auto store = mlir::dyn_cast<cir::StoreOp>(user);
+    auto slot = store && store.getValue() == call->getResult(0)
+                    ? store.getAddr().getDefiningOp<cir::AllocaOp>()
+                    : cir::AllocaOp();
+    return slot && llvm::all_of(slot->getUsers(), [&](mlir::Operation *use) {
+             auto load = mlir::dyn_cast<cir::LoadOp>(use);
+             return use == store || (load && load->use_empty());
+           });
+  });
+}
+
 /// Whether `op` contains a break or a continue that leaves it.
 static bool jumpsOut(mlir::Operation *op) {
   return op
@@ -227,12 +242,15 @@ struct Jumps {
 };
 
 /// Follows the paths through one function from its start, and reports the
-/// copies of objects that were moved from on every path to them.
+/// uses of objects that were moved from on every path to them.
 class FunctionAnalysis {
 public:
   FunctionAnalysis(const mlir::SymbolTable &symbols,
-                   llvm::function_ref<bool(const UseAfterMoveFinding &)> report)
-      : symbols(symbols), report(report) {}
+                   llvm::function_ref<bool(const UseAfterMoveFinding &)> report,
+                   ClassifyCallArgument classify,
+                   llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable)
+      : symbols(symbols), report(report), classify(classify),
+        isDeclaredVariable(isDeclaredVariable) {}
 
   /// Follow the paths through `region` from the current state, which becomes
   /// the state of the paths that fall through it.
@@ -272,22 +290,28 @@ private:
 
   const Moves *findMoves(Object object) const;
   /// Report `use` if `object` is moved-from. Return whether to forget it.
-  bool reportUse(Object object, cir::CallOp use);
+  bool reportUse(Object object, UseAfterMoveEvent use, UseAfterMoveKind kind);
   /// Record that `move` moved from `source` into `destination`.
-  void recordMove(Object source, cir::CallOp move, Object destination);
+  void recordMove(Object source, UseAfterMoveEvent move, Object destination);
+  /// `call` receives the objects that its arguments from `first` on refer
+  /// to. A constructor can keep their addresses in the object it constructs,
+  /// e.g. a stream that writes to a string.
+  void useArguments(cir::CallOp call, unsigned first, bool keepsAddresses);
   void visitCall(cir::CallOp call);
   void visit(mlir::Operation &op);
 
   const mlir::SymbolTable &symbols;
   llvm::function_ref<bool(const UseAfterMoveFinding &)> report;
+  ClassifyCallArgument classify;
+  llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable;
   State state;
   /// The jumps out of the iteration of the innermost loop being followed.
   Jumps *jumps = nullptr;
   /// Whether to report findings. A loop turns this off while it looks for
   /// the state in which its later iterations start.
   bool reporting = true;
-  /// The copies already reported, since a loop can follow them again.
-  llvm::DenseSet<mlir::Operation *> reported;
+  /// The uses already reported, since a loop can follow them again.
+  llvm::DenseSet<std::pair<mlir::Operation *, unsigned>> reported;
   /// The operations followed so far, and how many to follow at most.
   unsigned steps = 0;
   static constexpr unsigned maxSteps = 1000000;
@@ -456,6 +480,11 @@ Exit FunctionAnalysis::visitLoop(cir::LoopOpInterface loop) {
       return std::nullopt;
     State next = std::move(state);
     next.dropValuesOf(op);
+    // Without a visible initializer, assume the variable starts each
+    // iteration in a new lifetime.
+    next.moves.remove_if([](const auto &entry) {
+      return !entry.first.template getDefiningOp<cir::AllocaOp>().getInit();
+    });
     for (auto &variable : next.moves)
       for (auto &member : variable.second)
         for (UseAfterMoveEvent &move : member.second)
@@ -508,8 +537,12 @@ void FunctionAnalysis::havoc(mlir::Region &region, mlir::Operation *boundary) {
 
 Object FunctionAnalysis::identifyVariable(mlir::Value address) const {
   if (auto variable = address.getDefiningOp<cir::AllocaOp>()) {
+    // CIRGen puts temporaries outside loops and does not mark them `init`.
+    // A client can distinguish declarations without that marker from them.
     if (!variable.isDynamic() &&
-        mlir::isa<cir::RecordType>(variable.getAllocaType()))
+        mlir::isa<cir::RecordType>(variable.getAllocaType()) &&
+        (variable.getInit() ||
+         (isDeclaredVariable && isDeclaredVariable(variable))))
       return {variable, std::nullopt};
     return {};
   }
@@ -590,25 +623,86 @@ const Moves *FunctionAnalysis::findMoves(Object object) const {
   return calls == it->second.end() ? nullptr : &calls->second;
 }
 
-bool FunctionAnalysis::reportUse(Object object, cir::CallOp use) {
+bool FunctionAnalysis::reportUse(Object object, UseAfterMoveEvent use,
+                                 UseAfterMoveKind kind) {
   const Moves *moves = findMoves(object);
   if (!moves)
     return false;
-  if (!reporting || reported.contains(use))
+  std::pair<mlir::Operation *, unsigned> key{use.call, use.argument};
+  if (!reporting || reported.contains(key))
     return true;
-  if (!report({llvm::to_vector<2>(*moves), use, object.variable,
+  if (!report({llvm::to_vector<2>(*moves), use, kind, object.variable,
                object.memberIndex}))
     return false;
-  reported.insert(use);
+  reported.insert(key);
   return true;
 }
 
-void FunctionAnalysis::recordMove(Object source, cir::CallOp move,
+void FunctionAnalysis::recordMove(Object source, UseAfterMoveEvent move,
                                   Object destination) {
   forget(source);
   if (!state.escaped.contains(source.address()) &&
       !source.overlaps(destination))
     state.moves[source.address()][source.memberIndex] = {{move}};
+}
+
+/// Whether `value` holds the address of an object of class type.
+static bool pointsToRecord(mlir::Value value) {
+  auto pointer = mlir::dyn_cast<cir::PointerType>(value.getType());
+  return pointer && mlir::isa<cir::RecordType>(pointer.getPointee());
+}
+
+/// A returned address is kept if it escapes immediate access to the object.
+static bool keepsResultAddress(mlir::Value address) {
+  return llvm::any_of(address.getUsers(), [&](mlir::Operation *user) {
+    if (auto call = mlir::dyn_cast<cir::CallOp>(user))
+      return !llvm::is_contained(call.getArgOperands(), address);
+    if (auto copy = mlir::dyn_cast<cir::CopyOp>(user))
+      return copy.getSrc() != address || copy.getDst() == address;
+    if (mlir::isa<cir::GetMemberOp, cir::BaseClassAddrOp>(user))
+      return keepsResultAddress(user->getResult(0));
+    return !mlir::isa<cir::LoadOp>(user);
+  });
+}
+
+void FunctionAnalysis::useArguments(cir::CallOp call, unsigned first,
+                                    bool keepsAddresses) {
+  mlir::OperandRange args = call.getArgOperands();
+  // The call moves from the objects it consumes after it received all of its
+  // arguments, so a use of the same call is in a later iteration of a loop.
+  // It can also restore them through another argument.
+  llvm::SmallVector<std::pair<Object, unsigned>, 1> consumed;
+  llvm::SmallVector<Object, 2> modified;
+  const bool keepsResult =
+      call->getNumResults() && pointsToRecord(call->getResult(0)) &&
+      !isResultUnused(call) && keepsResultAddress(call->getResult(0));
+  for (unsigned index = first; index != args.size(); ++index) {
+    Object object = identify(args[index]);
+    CallArgumentEffect effect =
+        object && classify ? classify(call, index) : CallArgumentEffect::Modify;
+    if (effect == CallArgumentEffect::Consume) {
+      reportUse(object, {call, index}, UseAfterMoveKind::Move);
+      consumed.push_back({object, index});
+      continue;
+    }
+    if (effect == CallArgumentEffect::Read &&
+        reportUse(object, {call, index}, UseAfterMoveKind::Call)) {
+      // Only the first use after a move is reported.
+      forget(object);
+    }
+    if (keepsAddresses || !object ||
+        (keepsResult && effect == CallArgumentEffect::Modify)) {
+      escape(args[index]);
+    } else if (effect == CallArgumentEffect::Modify) {
+      forget(object);
+      modified.push_back(object);
+    }
+  }
+  for (auto [object, index] : consumed)
+    if (llvm::none_of(modified, [&, &object = object](const Object &other) {
+          return object.overlaps(other);
+        }))
+      recordMove(object, {call, index}, Object());
 }
 
 void FunctionAnalysis::visitCall(cir::CallOp call) {
@@ -617,11 +711,11 @@ void FunctionAnalysis::visitCall(cir::CallOp call) {
   auto callee = name ? symbols.lookup<cir::FuncOp>(*name) : cir::FuncOp();
   // Only the effects of special members are modeled. Even a special member
   // can return a reference to an operand, so its effects are only modeled
-  // when its result is unused.
+  // when its result is unused. Other calls use the objects whose address
+  // they receive, and can modify or consume them.
   if (!callee || args.empty() || !callee.isCXXSpecialMemberFunction() ||
-      !call->use_empty()) {
-    for (mlir::Value arg : args)
-      escape(arg);
+      !isResultUnused(call)) {
+    useArguments(call, /*first=*/0, /*keepsAddresses=*/false);
     return;
   }
 
@@ -631,9 +725,22 @@ void FunctionAnalysis::visitCall(cir::CallOp call) {
     return;
   }
   if (callee.isCxxSpecialAssignment()) {
+    // An assignment reads its source. A move assignment also moves from it.
     // A user-defined assignment operator can modify both of its operands.
-    for (mlir::Value arg : args)
-      forget(identify(arg));
+    auto assign = mlir::cast<cir::CXXAssignAttr>(callee.getFuncInfoAttr());
+    bool isMove = assign.getAssignKind() == cir::AssignKind::Move;
+    Object source = args.size() == 2 && !assign.getIsTrivial()
+                        ? identify(args[1])
+                        : Object();
+    Object destinationObject = identify(destination);
+    bool accepted = source && reportUse(source, {call, 1},
+                                        isMove ? UseAfterMoveKind::Move
+                                               : UseAfterMoveKind::Copy);
+    forget(destinationObject);
+    if (source && isMove)
+      recordMove(source, {call, 1}, destinationObject);
+    else if (accepted)
+      forget(source);
     return;
   }
 
@@ -643,10 +750,14 @@ void FunctionAnalysis::visitCall(cir::CallOp call) {
   // operands. They still construct their destination, which is handled
   // below. A trivial move is a copy, which leaves its source unchanged.
   auto ctor = mlir::cast<cir::CXXCtorAttr>(callee.getFuncInfoAttr());
+  const cir::CtorKind kind = ctor.getCtorKind();
   Object source =
-      args.size() == 2 && !ctor.getIsTrivial() ? identify(args[1]) : Object();
-  if (source && ctor.getCtorKind() == cir::CtorKind::Copy &&
-      reportUse(source, call)) {
+      args.size() == 2 && !ctor.getIsTrivial() &&
+              (kind == cir::CtorKind::Copy || kind == cir::CtorKind::Move)
+          ? identify(args[1])
+          : Object();
+  if (source && kind == cir::CtorKind::Copy &&
+      reportUse(source, {call, 1}, UseAfterMoveKind::Copy)) {
     // A copy constructor can modify its source, e.g. a mutable member of it,
     // so another copy needs another move to be reported.
     forget(source);
@@ -656,13 +767,19 @@ void FunctionAnalysis::visitCall(cir::CallOp call) {
   // an object in storage that held a moved-from object starts a new object.
   Object destinationObject = identify(destination);
   retire(destination);
-  if (source && ctor.getCtorKind() == cir::CtorKind::Move) {
-    recordMove(source, call, destinationObject);
+  if (source && kind == cir::CtorKind::Move) {
+    reportUse(source, {call, 1}, UseAfterMoveKind::Move);
+    recordMove(source, {call, 1}, destinationObject);
     return;
   }
-  if (!source || ctor.getCtorKind() != cir::CtorKind::Copy)
-    for (mlir::Value arg : args.drop_front())
-      escape(arg);
+  if (source)
+    return;
+  if (!ctor.getIsTrivial()) {
+    useArguments(call, /*first=*/1, /*keepsAddresses=*/true);
+    return;
+  }
+  for (mlir::Value arg : args.drop_front())
+    escape(arg);
 }
 
 /// A projected address does not escape when it is only read, including
@@ -735,7 +852,9 @@ void FunctionAnalysis::visit(mlir::Operation &op) {
 
 void cir::analyzeUseAfterMove(
     mlir::ModuleOp module,
-    llvm::function_ref<bool(const UseAfterMoveFinding &)> report) {
+    llvm::function_ref<bool(const UseAfterMoveFinding &)> report,
+    ClassifyCallArgument classify,
+    llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable) {
   const mlir::SymbolTable symbols(module);
   for (auto func : module.getOps<cir::FuncOp>()) {
     // A goto can reach a label from anywhere in the function.
@@ -743,6 +862,7 @@ void cir::analyzeUseAfterMove(
         func.walk([](cir::LabelOp) { return mlir::WalkResult::interrupt(); })
             .wasInterrupted())
       continue;
-    FunctionAnalysis(symbols, report).walk(func.getBody());
+    FunctionAnalysis(symbols, report, classify, isDeclaredVariable)
+        .walk(func.getBody());
   }
 }
