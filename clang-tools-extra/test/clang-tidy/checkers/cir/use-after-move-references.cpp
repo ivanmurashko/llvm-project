@@ -202,6 +202,14 @@ void take_apart() {
   Item second = std::move(b).takeSecond();
 }
 
+// A member function that returns an rvalue reference to its object does not
+// move from it.
+void use_after_self() {
+  Builder b;
+  std::move(b).self();
+  int n = b.size();
+}
+
 void inherited_member_read_before_move() {
   Vector v;
   int n = v.Count;
@@ -230,6 +238,14 @@ void returned_reference_does_not_restore() {
   // CHECK-MESSAGES: :[[@LINE-3]]:8: note: object moved from here
 }
 
+void returned_pointer_is_kept() {
+  Item s;
+  Item *p = &select(s);
+  take(std::move(s));
+  *p = Item();
+  s.size();
+}
+
 struct Writer {
   Writer(Item &);
   ~Writer();
@@ -253,6 +269,41 @@ void modifying_entry_does_not_restore_key(Item &key) {
   key.size();
   // CHECK-MESSAGES: :[[@LINE-1]]:3: warning: use of a moved-from object [cir-use-after-move]
   // CHECK-MESSAGES: :[[@LINE-4]]:8: note: object moved from here
+}
+
+void reference_escapes_through_constructor(Item s) {
+  Item &r = s.self();
+  Writer w(r);
+  take(std::move(s));
+  w.write();
+  s.size();
+}
+
+void reference_escapes_through_pointer(Item s) {
+  Item &r = s.self();
+  Item *p = &r;
+  take(std::move(s));
+  *p = Item();
+  s.size();
+}
+
+void reference_escapes_through_capture(Item s) {
+  Item &r = s.self();
+  auto write = [&r] { r = Item(); };
+  take(std::move(s));
+  write();
+  s.size();
+}
+
+void consume(Items &&);
+void element_reference_escapes(Items v) {
+  Item &r = v.front();
+  Writer w(r);
+  consume(std::move(v));
+  w.write();
+  v.size();
+  // CHECK-MESSAGES: :[[@LINE-1]]:3: warning: use of a moved-from object [cir-use-after-move]
+  // CHECK-MESSAGES: :[[@LINE-4]]:11: note: object moved from here
 }
 
 void restored_through_container(Items &items) {
@@ -299,6 +350,13 @@ void not_only_local_roots(bool b) {
   with_scalar_argument.size();
 }
 
+// The indirect callee is not an argument that can supply a local root.
+void indirect_result_without_pointer_arguments(Item &(*lookup)(int)) {
+  Item &r = lookup(0);
+  take(std::move(r));
+  r.size();
+}
+
 struct VirtualItem {
   int value;
   VirtualItem() noexcept;
@@ -316,6 +374,14 @@ void virtual_read(VirtualItem &s) {
   // CHECK-MESSAGES: :[[@LINE-3]]:8: note: object moved from here
 }
 
+void build_twice() {
+  Builder b;
+  Item first = std::move(b).build();
+  Item second = std::move(b).build();
+  // CHECK-MESSAGES: :[[@LINE-1]]:17: warning: move from a moved-from object [cir-use-after-move]
+  // CHECK-MESSAGES: :[[@LINE-3]]:16: note: object moved from here
+}
+
 struct Extended : Item {
   Extended(Extended &&) noexcept;
   char extra;
@@ -328,4 +394,13 @@ void kept_base_with_tail_padding(Extended e) {
   consume(std::move(e));
   *p = Item();
   e.size();
+}
+
+void binding_alias_does_not_write_through_it(Item &s) {
+  Item &r = s.self();
+  take(std::move(s));
+  Item &alias = r;
+  s.size();
+  // CHECK-MESSAGES: :[[@LINE-1]]:3: warning: use of a moved-from object [cir-use-after-move]
+  // CHECK-MESSAGES: :[[@LINE-4]]:8: note: object moved from here
 }
