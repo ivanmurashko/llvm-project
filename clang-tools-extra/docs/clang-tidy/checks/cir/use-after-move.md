@@ -35,7 +35,15 @@ Some calls with such a parameter don't always move from the argument, and the
 check doesn't take them to move from it:
 
 - The member functions `insert`, `emplace`, `emplace_hint`, `try_emplace` and
-  `insert_or_assign`, which can only move from the argument if they insert it.
+  `insert_or_assign` of a map or a set with unique keys only move from the
+  argument if they insert it, except for the mapped value of
+  `insert_or_assign`, which they assign otherwise. The other standard
+  containers always insert. Either way, only an element or a mapped value of
+  the type of the argument moves from it: an element like a `std::string_view`
+  only borrows a `std::string`. For a class outside of `std`, the check can't
+  tell and treats it like a map.
+- `emplace_back` and `emplace_front` when the class declares a trivially
+  copyable `value_type`, such as a pointer or a `std::string_view`.
 - `operator[]`, and functions that pass the argument on by returning an rvalue
   reference, like `std::get`, and `std::forward_as_tuple`. A move assignment
   moves even if it returns an rvalue reference.
@@ -47,8 +55,8 @@ check doesn't take them to move from it:
   `std::string_view`, which a move leaves unchanged.
 
 A member function with a `&&` qualifier often moves only a part of its object,
-like a getter that moves a member out of it, so calling another one is not
-reported as a second move.
+like a getter that moves a member out of it, so calling a different
+`&&`-qualified member function is not reported as a second move.
 
 The check reports the first use of a moved-from object, which can be:
 
@@ -63,7 +71,15 @@ The check reports the first use of a moved-from object, which can be:
   that only takes the address of the object still uses it. A call that can
   modify the object, like `clear()`, can also restore it, so the check stops
   looking for a use. `std::unique_ptr`, `std::shared_ptr` and `std::weak_ptr`
-  are null after a move, so only dereferencing one is a use of it.
+  are null after a move, so only dereferencing one is a use of it. The
+  standard also specifies what some member functions of other types return
+  after a move, so calling them is not a use: `has_value()` and
+  `operator bool` of `std::optional`, `owns_lock()`, `operator bool` and
+  `mutex()` of `std::unique_lock` and `std::shared_lock`, `joinable()` and
+  `get_id()` of `std::thread` and `std::jthread`, `valid()` of
+  `std::future`, `std::shared_future` and `std::packaged_task`, and `index()`
+  and `valueless_by_exception()` of `std::variant`. Comparing a
+  `std::optional` with `std::nullopt` is not a use either.
 
 The check reports a use when:
 
@@ -122,9 +138,13 @@ The check has these limitations:
   Binding a reference to a base class subobject stops tracking the object.
 - Global variables, members of unions, members whose type is an empty class,
   members of base classes and members of members are not tracked.
-- The check doesn't follow `switch` statements or exception handlers, and
-  stops tracking the objects that they use. This includes the `switch`
-  statements in GoogleTest's `EXPECT_*` and `ASSERT_*` macros.
+- A `catch` handler starts with what holds wherever the `try` block can throw,
+  both before and after a call that throws, so a move by a call that throws
+  does not count. A handler can also be entered when destroying an exception
+  object at the end of an inner handler throws.
+- The check doesn't follow `switch` statements, and stops tracking the objects
+  that they use. This includes the `switch` statements in GoogleTest's
+  `EXPECT_*` and `ASSERT_*` macros.
 - It doesn't analyze functions with labels, which a `goto` can reach from
   anywhere.
 - Like code generation, the check only sees the functions that the
