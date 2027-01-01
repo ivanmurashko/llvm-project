@@ -273,12 +273,18 @@ static bool isMove(const CallArgument &A, bool mapSetInsertMoves) {
   return !A.Callee->isInStdNamespace() || !Name->isStr("forward_as_tuple");
 }
 
-static bool reinitializes(const CallArgument &A, const CXXMethodDecl &Method) {
+static bool reinitializes(const CallArgument &A, const CXXMethodDecl &Method,
+                          bool namedRefills) {
   if (Method.getOverloadedOperator() == OO_Equal ||
       Method.hasAttr<ReinitializesAttr>())
     return true;
   const CXXRecordDecl *Record = A.Arg ? getStandardClass(A.Arg) : nullptr;
-  if (!Record || !Method.getIdentifier())
+  if (!Method.getIdentifier())
+    return false;
+  if (namedRefills && llvm::is_contained({"clear", "assign", "reset"},
+                                         Method.getName()))
+    return true;
+  if (!Record)
     return false;
   if (Method.getName() == "reset")
     return llvm::is_contained(
@@ -301,7 +307,8 @@ static bool reinitializes(const CallArgument &A, const CXXMethodDecl &Method) {
 /// the object.
 static cir::CallArgumentEffect classify(const CallArgument &A,
                                         bool nonConstMemberUses,
-                                        bool mapSetInsertMoves) {
+                                        bool mapSetInsertMoves,
+                                        bool namedRefills) {
   if (isMove(A, mapSetInsertMoves))
     return cir::CallArgumentEffect::Consume;
   const bool SmartPointer = A.Arg && isStandardSmartPointer(A.Arg);
@@ -311,7 +318,7 @@ static cir::CallArgumentEffect classify(const CallArgument &A,
     if (Op == OO_Arrow || (Op == OO_Star && Method->getNumParams() == 0))
       return cir::CallArgumentEffect::Read;
     if (Method->isConst() ||
-        (nonConstMemberUses && !reinitializes(A, *Method)))
+        (nonConstMemberUses && !reinitializes(A, *Method, namedRefills)))
       return (SmartPointer && Op != OO_Subscript) || readsSpecifiedState(A)
                  ? cir::CallArgumentEffect::Inspect
                  : cir::CallArgumentEffect::Read;
@@ -383,7 +390,7 @@ static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
                         ClangTidyContext &Context,
                         cir::UseAfterMoveOptions AnalysisOptions,
                         bool NonConstMemberUses, bool MapSetInsertMoves,
-                        StringRef Step = {}) {
+                        StringRef Step = {}, bool NamedRefills = false) {
   const SourceManager &SM = AST.getSourceManager();
   const std::string Tag = Step.empty() ? "" : (" [step " + Step + "]").str();
   cir::analyzeUseAfterMove(
@@ -495,7 +502,7 @@ static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
       },
       [&](cir::CallOp Call, unsigned Argument) {
         return classify(getCallArgument(Generator, {Call, Argument}),
-                        NonConstMemberUses, MapSetInsertMoves);
+                        NonConstMemberUses, MapSetInsertMoves, NamedRefills);
       },
       [&](cir::AllocaOp Alloca) { return Generator.getSourceDecl(Alloca); },
       AnalysisOptions);
@@ -515,7 +522,8 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
         Options.get("WholeObjectMemberUses", false);
     runAnalysis(Generator, AST, Context, AnalysisOptions,
                 Options.get("NonConstMemberUses", false),
-                Options.get("MapSetInsertMoves", false));
+                Options.get("MapSetInsertMoves", false), {},
+                Options.get("NamedRefills", false));
     return;
   }
 

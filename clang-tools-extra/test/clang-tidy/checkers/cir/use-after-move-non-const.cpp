@@ -1,7 +1,12 @@
 // REQUIRES: clang-tidy-cir
-// RUN: %check_clang_tidy %s cir-use-after-move %t -- \
+// RUN: %check_clang_tidy -check-suffixes=,CUSTOM %s cir-use-after-move %t -- \
 // RUN:   --experimental-cir-checks \
 // RUN:   --config='{CheckOptions: {cir-use-after-move.NonConstMemberUses: true}}' \
+// RUN:   -- --target=x86_64-unknown-linux-gnu
+
+// RUN: %check_clang_tidy %s cir-use-after-move %t -- \
+// RUN:   --experimental-cir-checks \
+// RUN:   --config='{CheckOptions: {cir-use-after-move.NonConstMemberUses: true, cir-use-after-move.NamedRefills: true}}' \
 // RUN:   -- --target=x86_64-unknown-linux-gnu
 
 #include <utility>
@@ -28,7 +33,7 @@ void custom_clear() {
   Item x;
   take(std::move(x));
   x.clear();
-  // CHECK-MESSAGES: :[[@LINE-1]]:3: warning: use of a moved-from object
+  // CHECK-MESSAGES-CUSTOM: :[[@LINE-1]]:3: warning: use of a moved-from object
 }
 
 void annotated_refill() {
