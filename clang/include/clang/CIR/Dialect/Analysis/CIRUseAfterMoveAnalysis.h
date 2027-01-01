@@ -95,6 +95,7 @@ struct UseAfterMoveOptions {
   bool followSwitch = false;
   bool anyPath = false;
   bool memberUses = false;
+  bool wholeObjectMemberUses = false;
   llvm::function_ref<void(cir::FuncOp)> reportEmbeddedCase = nullptr;
 };
 

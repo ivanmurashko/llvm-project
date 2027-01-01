@@ -1,7 +1,12 @@
 // REQUIRES: clang-tidy-cir
-// RUN: %check_clang_tidy %s cir-use-after-move %t -- \
+// RUN: %check_clang_tidy -check-suffixes=,BASE %s cir-use-after-move %t -- \
 // RUN:   --experimental-cir-checks \
 // RUN:   --config='{CheckOptions: {cir-use-after-move.MemberUses: true}}' \
+// RUN:   -- --target=x86_64-unknown-linux-gnu
+
+// RUN: %check_clang_tidy %s cir-use-after-move %t -- \
+// RUN:   --experimental-cir-checks \
+// RUN:   --config='{CheckOptions: {cir-use-after-move.MemberUses: true, cir-use-after-move.WholeObjectMemberUses: true}}' \
 // RUN:   -- --target=x86_64-unknown-linux-gnu
 
 #include <utility>
@@ -62,4 +67,14 @@ void nested_address_escape() {
   retain(p);
   takeOuter(std::move(x));
   x.item.count = 1;
+}
+
+struct Derived : Item {
+  int extra;
+};
+
+int after_base_move(Derived &x) {
+  take(std::move(x));
+  return x.extra;
+  // CHECK-MESSAGES-BASE: :[[@LINE-1]]:12: warning: use of a moved-from object
 }

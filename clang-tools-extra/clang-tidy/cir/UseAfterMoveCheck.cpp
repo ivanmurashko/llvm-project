@@ -511,6 +511,8 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
     AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
     AnalysisOptions.anyPath = Options.get("AnyPath", false);
     AnalysisOptions.memberUses = Options.get("MemberUses", false);
+    AnalysisOptions.wholeObjectMemberUses =
+        Options.get("WholeObjectMemberUses", false);
     runAnalysis(Generator, AST, Context, AnalysisOptions,
                 Options.get("NonConstMemberUses", false),
                 Options.get("MapSetInsertMoves", false));

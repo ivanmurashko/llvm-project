@@ -1021,14 +1021,16 @@ bool FunctionAnalysis::reportUse(Object object, UseAfterMoveEvent use,
   const Moves *moves = findMoves(object);
   if (!moves)
     return false;
-  auto compatible = [&](UseAfterMoveEvent move) {
-    return memberAccess || overlap(move, use);
-  };
   const bool wholeObjectMove =
       kind == UseAfterMoveKind::Move &&
       !getBase(use.call.getArgOperand(use.argument));
   auto movesBase = [](UseAfterMoveEvent move) {
     return getBase(move.call.getArgOperand(move.argument)).has_value();
+  };
+  auto compatible = [&](UseAfterMoveEvent move) {
+    if (memberAccess)
+      return !options.wholeObjectMemberUses || !movesBase(move);
+    return overlap(move, use);
   };
   llvm::SmallVector<UseAfterMoveEvent, 2> reaching;
   if (options.anyPath) {
