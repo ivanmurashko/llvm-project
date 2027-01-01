@@ -39,3 +39,27 @@ void call() {
   x.field.change();
   // CHECK-MESSAGES: :[[@LINE-1]]:{{[0-9]+}}: warning: use of a moved-from object
 }
+
+struct Outer {
+  Item item;
+  Outer();
+  Outer(Outer &&);
+};
+void takeOuter(Outer);
+
+void nested_field() {
+  Outer x;
+  x.item.count = 0;
+  takeOuter(std::move(x));
+  x.item.count = 1;
+  // CHECK-MESSAGES: :[[@LINE-1]]:3: warning: use of a moved-from object
+}
+
+void retain(int *);
+void nested_address_escape() {
+  Outer x;
+  int *p = &x.item.count;
+  retain(p);
+  takeOuter(std::move(x));
+  x.item.count = 1;
+}

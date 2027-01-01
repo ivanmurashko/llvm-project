@@ -313,6 +313,7 @@ private:
 
   Object identifyVariable(mlir::Value address) const;
   Object identify(mlir::Value address) const;
+  Object identifyEnclosingMember(mlir::Value address) const;
   Object referent(cir::AllocaOp slot) const;
   // Each root is either reachable through the address or only a source used
   // to compute it. Return whether all roots are local.
@@ -842,6 +843,15 @@ Object FunctionAnalysis::identify(mlir::Value address) const {
   return {object.variable, static_cast<unsigned>(member.getIndex())};
 }
 
+Object FunctionAnalysis::identifyEnclosingMember(mlir::Value address) const {
+  while (auto field = address.getDefiningOp<cir::GetMemberOp>()) {
+    if (Object member = identify(address))
+      return member;
+    address = field.getAddr();
+  }
+  return {};
+}
+
 mlir::Type FunctionAnalysis::declaredType(mlir::Value address) const {
   if (Object object = identify(address))
     return object.declaredType();
@@ -975,6 +985,8 @@ void FunctionAnalysis::escape(mlir::Value address, bool followCall) {
     return;
   Roots roots;
   Object object = identify(address);
+  if (!object && options.memberUses)
+    object = identifyEnclosingMember(address);
   if (!object)
     object = referent(address.getDefiningOp<cir::AllocaOp>());
   if (object) {
@@ -1300,8 +1312,10 @@ void FunctionAnalysis::visit(mlir::Operation &op) {
           reportUse(base, {nullptr, 0}, UseAfterMoveKind::Call, member))
         forget(base);
     }
-    // A member the analysis cannot name could be written to unnoticed.
-    if (!identify(member.getResult()))
+    // A nested address computation is local to its enclosing member. If
+    // that address is eventually retained, escape() accounts for it then.
+    if (!identify(member.getResult()) &&
+        (!options.memberUses || !identifyEnclosingMember(member.getResult())))
       escape(member.getAddr());
   } else if (!mlir::isa<cir::LoadOp, cir::AllocaOp, cir::BaseClassAddrOp,
                         cir::VTableGetVPtrOp, cir::ConstructCatchParamOp,
