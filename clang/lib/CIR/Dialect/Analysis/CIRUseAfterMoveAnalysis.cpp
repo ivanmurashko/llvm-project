@@ -65,7 +65,7 @@ struct State {
 
   /// Keep only what also holds in `other`, the state at the same point on
   /// other paths. Return whether this state changed.
-  bool meet(const State &other);
+  bool meet(const State &other, bool anyPath);
   /// Forget the values defined in `op`: they do not exist after it, and the
   /// next iteration of a loop defines new ones.
   void dropValuesOf(mlir::Operation *op);
@@ -73,10 +73,34 @@ struct State {
 
 } // namespace
 
-bool State::meet(const State &other) {
+bool State::meet(const State &other, bool anyPath) {
+  bool changed = false;
+  auto mergeMoves = [&](Moves &current, const Moves &incoming) {
+    for (const UseAfterMoveEvent &move : incoming) {
+      auto sameCall = llvm::find(current, move);
+      if (sameCall == current.end()) {
+        current.push_back(move);
+        changed = true;
+      } else if (move.fromEarlierIteration && !sameCall->fromEarlierIteration) {
+        sameCall->fromEarlierIteration = true;
+        changed = true;
+      }
+    }
+  };
   const size_t numEscaped = escaped.size();
+  if (anyPath) {
+    // A path that still tracks the object can supply a move even if the
+    // address escaped on another path.
+    escaped.remove_if([&](mlir::Value v) { return !other.escaped.contains(v); });
+    changed = escaped.size() != numEscaped;
+    for (const auto &[variable, members] : other.moves)
+      for (const auto &[index, calls] : members)
+        mergeMoves(moves[variable][index], calls);
+    return changed;
+  }
+
   escaped.insert(other.escaped.begin(), other.escaped.end());
-  bool changed = escaped.size() != numEscaped;
+  changed = escaped.size() != numEscaped;
   // An object stays moved-from if it is on every path, by any of their moves.
   moves.remove_if([&](auto &entry) {
     auto it = other.moves.find(entry.first);
@@ -86,18 +110,7 @@ bool State::meet(const State &other) {
       auto otherCalls = it->second.find(member.first);
       if (otherCalls == it->second.end())
         return changed = true;
-      for (const UseAfterMoveEvent &move : otherCalls->second) {
-        auto sameCall = llvm::find_if(
-            member.second, [&](const auto &event) { return event == move; });
-        if (sameCall == member.second.end()) {
-          member.second.push_back(move);
-          changed = true;
-        } else if (move.fromEarlierIteration &&
-                   !sameCall->fromEarlierIteration) {
-          sameCall->fromEarlierIteration = true;
-          changed = true;
-        }
-      }
+      mergeMoves(member.second, otherCalls->second);
       return false;
     });
     return entry.second.empty();
@@ -111,15 +124,6 @@ void State::dropValuesOf(mlir::Operation *op) {
   };
   escaped.remove_if(isDefinedIn);
   moves.remove_if([&](const auto &entry) { return isDefinedIn(entry.first); });
-}
-
-/// Add `other`, the state at a point on other paths, to `paths`, the state at
-/// the same point on the paths followed so far, if any.
-static void join(std::optional<State> &paths, State other) {
-  if (paths)
-    paths->meet(other);
-  else
-    paths = std::move(other);
 }
 
 /// Whether `slot` holds a C++ reference the analysis can follow. CIRGen emits
@@ -295,6 +299,7 @@ private:
                      mlir::Region &second);
   Exit visitLoop(cir::LoopOpInterface loop);
   Exit visitSwitch(cir::SwitchOp op);
+  void join(std::optional<State> &paths, State other);
   /// Follow the body of `op`, and the handlers that catch what it throws.
   Exit visitTry(cir::TryOp op);
   /// An exception can be thrown in state `paths`.
@@ -375,6 +380,15 @@ private:
 };
 
 } // namespace
+
+/// Add `other`, the state at a point on other paths, to `paths`, the state at
+/// the same point on the paths followed so far, if any.
+void FunctionAnalysis::join(std::optional<State> &paths, State other) {
+  if (paths)
+    paths->meet(other, options.anyPath);
+  else
+    paths = std::move(other);
+}
 
 Exit FunctionAnalysis::walk(mlir::Region &region) {
   if (region.empty())
@@ -483,7 +497,7 @@ Exit FunctionAnalysis::walkOp(mlir::Operation &op) {
   visit(op);
   // A call that throws can have done any part of what it does.
   if (before) {
-    before->meet(state);
+    before->meet(state, options.anyPath);
     addThrow(std::move(*before));
   }
   return Exit::FallThrough;
@@ -505,7 +519,7 @@ Exit FunctionAnalysis::visitBranches(mlir::Operation *op, mlir::Region &first,
   if (elseExit == Exit::Ends)
     state = std::move(thenState);
   else
-    state.meet(thenState);
+    state.meet(thenState, options.anyPath);
   return Exit::FallThrough;
 }
 
@@ -563,7 +577,7 @@ Exit FunctionAnalysis::visitLoop(cir::LoopOpInterface loop) {
       addExit(std::move(*iterationJumps.breaks));
     if (iterationJumps.continues) {
       if (body == Exit::FallThrough)
-        state.meet(*iterationJumps.continues);
+        state.meet(*iterationJumps.continues, options.anyPath);
       else
         state = std::move(*iterationJumps.continues);
     } else if (body != Exit::FallThrough) {
@@ -599,9 +613,9 @@ Exit FunctionAnalysis::visitLoop(cir::LoopOpInterface loop) {
     bool stable = false;
     {
       llvm::SaveAndRestore silence(reporting, false);
-      for (unsigned i = 0; i != 4 && !stable && !unknown; ++i) {
+      for (unsigned i = 0; (options.anyPath || i != 4) && !stable && !unknown; ++i) {
         std::optional<State> next = iterate(*header);
-        stable = !next || !header->meet(*next);
+        stable = !next || !header->meet(*next, options.anyPath);
       }
     }
     unknown |= !stable;
@@ -990,20 +1004,32 @@ const Moves *FunctionAnalysis::findMoves(Object object) const {
 bool FunctionAnalysis::reportUse(Object object, UseAfterMoveEvent use,
                                  UseAfterMoveKind kind) {
   const Moves *moves = findMoves(object);
-  if (!moves || !llvm::all_of(*moves, [&](const UseAfterMoveEvent &move) {
-        return overlap(move, use);
-      }))
+  if (!moves)
     return false;
-  if (kind == UseAfterMoveKind::Move &&
-      !getBase(use.call.getArgOperand(use.argument)) &&
-      llvm::all_of(*moves, [](UseAfterMoveEvent move) {
-        return getBase(move.call.getArgOperand(move.argument)).has_value();
-      }))
-    return false;
+  auto compatible = [&](UseAfterMoveEvent move) { return overlap(move, use); };
+  const bool wholeObjectMove =
+      kind == UseAfterMoveKind::Move &&
+      !getBase(use.call.getArgOperand(use.argument));
+  auto movesBase = [](UseAfterMoveEvent move) {
+    return getBase(move.call.getArgOperand(move.argument)).has_value();
+  };
+  llvm::SmallVector<UseAfterMoveEvent, 2> reaching;
+  if (options.anyPath) {
+    llvm::copy_if(*moves, std::back_inserter(reaching), [&](auto move) {
+      return compatible(move) && !(wholeObjectMove && movesBase(move));
+    });
+    if (reaching.empty())
+      return false;
+  } else {
+    if (!llvm::all_of(*moves, compatible) ||
+        (wholeObjectMove && llvm::all_of(*moves, movesBase)))
+      return false;
+    reaching.append(*moves);
+  }
   std::pair<mlir::Operation *, unsigned> key{use.call, use.argument};
   if (!reporting || reported.contains(key))
     return true;
-  if (!report({llvm::to_vector<2>(*moves), use, kind, object.variable,
+  if (!report({std::move(reaching), use, kind, object.variable,
                object.memberIndex}))
     return false;
   reported.insert(key);

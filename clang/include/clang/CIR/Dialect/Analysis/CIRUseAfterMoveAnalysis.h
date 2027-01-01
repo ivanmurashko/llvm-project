@@ -57,7 +57,7 @@ struct UseAfterMoveEvent {
 /// An object that is used after it was moved from.
 struct UseAfterMoveFinding {
   /// The moves from the object, at least one. Every path to the use went
-  /// through one of them.
+  /// through one of them in the default analysis.
   llvm::SmallVector<UseAfterMoveEvent, 2> moves;
   /// The use of the moved-from object.
   UseAfterMoveEvent use;
@@ -91,6 +91,7 @@ using ClassifyCallArgument =
 
 struct UseAfterMoveOptions {
   bool followSwitch = false;
+  bool anyPath = false;
   llvm::function_ref<void(cir::FuncOp)> reportEmbeddedCase = nullptr;
 };
 

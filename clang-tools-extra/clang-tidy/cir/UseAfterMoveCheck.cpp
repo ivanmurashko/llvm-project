@@ -297,6 +297,7 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
                                       &Context);
   cir::UseAfterMoveOptions AnalysisOptions;
   AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
+  AnalysisOptions.anyPath = Options.get("AnyPath", false);
   cir::analyzeUseAfterMove(
       Generator.getModule(),
       [&](const cir::UseAfterMoveFinding &Finding) {
@@ -328,24 +329,35 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
           if (!isMove(M) ||
               (M.IsObject && Use.IsObject &&
                Finding.kind == cir::UseAfterMoveKind::Move &&
-               M.Callee->getCanonicalDecl() != Use.Callee->getCanonicalDecl()))
+               M.Callee->getCanonicalDecl() != Use.Callee->getCanonicalDecl())) {
+            if (AnalysisOptions.anyPath)
+              continue;
             return false;
+          }
           const bool SameCall = Event.call == Finding.use.call;
           const Expr *MoveExpr = getFullExpr(M.Call, AST);
-          if (!MoveExpr || (MoveExpr == UseExpr && !SameCall))
+          if (!MoveExpr || (MoveExpr == UseExpr && !SameCall)) {
+            if (AnalysisOptions.anyPath)
+              continue;
             return false;
+          }
           const Expr *MoveArg = M.Arg->IgnoreParenImpCasts();
           // A macro whose body both moves and uses leaves nothing to fix at
           // the place where it is used, unlike code passed to it as arguments.
           if (!SameCall && SM.isMacroBodyExpansion(M.Call->getExprLoc()) &&
               SM.isMacroBodyExpansion(Use.Call->getExprLoc()) &&
               SM.getExpansionLoc(M.Call->getExprLoc()) ==
-                  SM.getExpansionLoc(Use.Call->getExprLoc()))
+                  SM.getExpansionLoc(Use.Call->getExprLoc())) {
+            if (AnalysisOptions.anyPath)
+              continue;
             return false;
+          }
           Moves.push_back(
               {MoveArg, (Event.fromEarlierIteration || SameCall) &&
                             shareLoop(Event.call, Finding.use.call)});
         }
+        if (Moves.empty())
+          return false;
         llvm::sort(Moves, [&](const Move &A, const Move &B) {
           return SM.isBeforeInTranslationUnit(A.Arg->getExprLoc(),
                                               B.Arg->getExprLoc());
