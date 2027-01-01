@@ -19,6 +19,7 @@
 #include "clang/CIR/CIRGenerator.h"
 #include "clang/CIR/Dialect/Analysis/CIRUseAfterMoveAnalysis.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/JSON.h"
 #include <optional>
 
 namespace clang::tidy::cir_check {
@@ -384,13 +385,54 @@ static SourceLocation getMemberUseLocation(mlir::Value Address,
   return First;
 }
 
+static void appendLocation(llvm::json::Array &Identity, mlir::Location Loc) {
+  if (auto Opaque = mlir::dyn_cast<mlir::OpaqueLoc>(Loc))
+    Loc = Opaque.getFallbackLocation();
+  if (auto File = getFileLocation(Loc)) {
+    Identity.push_back(File.getFilename().getValue());
+    Identity.push_back(File.getLine());
+    Identity.push_back(File.getColumn());
+  } else {
+    Identity.push_back(nullptr);
+    Identity.push_back(nullptr);
+    Identity.push_back(nullptr);
+  }
+}
+
+static std::string objectTag(const cir::CIRGenerator &Generator,
+                             const SourceManager &SM,
+                             const cir::UseAfterMoveFinding &Finding,
+                             mlir::Operation *Use) {
+  auto Func = Use->getParentOfType<cir::FuncOp>();
+  cir::AllocaOp Variable = Finding.variable;
+  llvm::json::Array Identity;
+  appendLocation(Identity, Func.getLoc());
+  const Decl *D = Generator.getSourceDecl(Variable);
+  const auto Loc = D ? SM.getPresumedLoc(D->getLocation()) : PresumedLoc();
+  if (Loc.isValid()) {
+    Identity.push_back(Loc.getFilename());
+    Identity.push_back(Loc.getLine());
+    Identity.push_back(Loc.getColumn());
+  } else {
+    appendLocation(Identity, Variable.getLoc());
+  }
+  Identity.push_back(Variable.getName());
+  if (Finding.memberIndex)
+    Identity.push_back(*Finding.memberIndex);
+  else
+    Identity.push_back(nullptr);
+  return llvm::formatv(" [object {0}]", llvm::json::Value(std::move(Identity)))
+      .str();
+}
+
 static constexpr llvm::StringLiteral CheckName = "cir-use-after-move";
 
 static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
                         ClangTidyContext &Context,
                         cir::UseAfterMoveOptions AnalysisOptions,
                         bool NonConstMemberUses, bool MapSetInsertMoves,
-                        StringRef Step = {}, bool NamedRefills = false) {
+                        StringRef Step = {}, bool NamedRefills = false,
+                        bool ReportObjects = false) {
   const SourceManager &SM = AST.getSourceManager();
   const std::string Tag = Step.empty() ? "" : (" [step " + Step + "]").str();
   cir::analyzeUseAfterMove(
@@ -485,7 +527,12 @@ static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
             "use of a moved-from object"};
         {
           auto Diagnostic = Context.diag(CheckName, UseLoc, "%0%1");
-          Diagnostic << Messages[static_cast<unsigned>(Finding.kind)] << Tag;
+          std::string Suffix = Tag;
+          if (ReportObjects)
+            Suffix += objectTag(Generator, SM, Finding,
+                                Member ? Member.getOperation()
+                                       : UseCall.getOperation());
+          Diagnostic << Messages[static_cast<unsigned>(Finding.kind)] << Suffix;
           if (UseRange.isValid())
             Diagnostic << UseRange;
         }
@@ -513,6 +560,24 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
   ClangTidyCheck::OptionsView Options(CheckName,
                                       Context.getOptions().CheckOptions,
                                       &Context);
+  // Replay the two original policies to count objects on identical inputs.
+  // The other two runs apply both refinements.
+  if (Options.get("ExperimentRefinements", false)) {
+    for (bool Refined : {false, true})
+      for (bool AnyPath : {true, false}) {
+        cir::UseAfterMoveOptions AnalysisOptions;
+        AnalysisOptions.followSwitch = true;
+        AnalysisOptions.anyPath = AnyPath;
+        AnalysisOptions.memberUses = true;
+        AnalysisOptions.wholeObjectMemberUses = Refined;
+        const StringRef Step = Refined ? (AnyPath ? "refined-any" : "refined-every")
+                                       : (AnyPath ? "original-any" : "original-every");
+        runAnalysis(Generator, AST, Context, AnalysisOptions, true, true, Step,
+                    Refined, /*ReportObjects=*/true);
+      }
+    return;
+  }
+
   if (!Options.get("ExperimentMatrix", false)) {
     cir::UseAfterMoveOptions AnalysisOptions;
     AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
