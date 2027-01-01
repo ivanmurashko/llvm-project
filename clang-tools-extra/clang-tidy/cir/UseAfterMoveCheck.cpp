@@ -356,18 +356,15 @@ static SourceLocation getSourceLocation(mlir::Location Loc,
                                  File.getColumn());
 }
 
-void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
-                       ClangTidyContext &Context) {
-  static constexpr llvm::StringLiteral CheckName = "cir-use-after-move";
+static constexpr llvm::StringLiteral CheckName = "cir-use-after-move";
+
+static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
+                        ClangTidyContext &Context,
+                        cir::UseAfterMoveOptions AnalysisOptions,
+                        bool NonConstMemberUses, bool MapSetInsertMoves,
+                        StringRef Step = {}) {
   const SourceManager &SM = AST.getSourceManager();
-  ClangTidyCheck::OptionsView Options(CheckName, Context.getOptions().CheckOptions,
-                                      &Context);
-  cir::UseAfterMoveOptions AnalysisOptions;
-  AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
-  AnalysisOptions.anyPath = Options.get("AnyPath", false);
-  AnalysisOptions.memberUses = Options.get("MemberUses", false);
-  const bool NonConstMemberUses = Options.get("NonConstMemberUses", false);
-  const bool MapSetInsertMoves = Options.get("MapSetInsertMoves", false);
+  const std::string Tag = Step.empty() ? "" : (" [step " + Step + "]").str();
   cir::analyzeUseAfterMove(
       Generator.getModule(),
       [&](const cir::UseAfterMoveFinding &Finding) {
@@ -456,11 +453,12 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
         static constexpr llvm::StringLiteral Messages[] = {
             "copy of a moved-from object", "move from a moved-from object",
             "use of a moved-from object"};
-        auto Diagnostic = Context.diag(
-            CheckName, UseLoc, Messages[static_cast<unsigned>(Finding.kind)]);
-        if (UseRange.isValid())
-          Diagnostic << UseRange;
-        Diagnostic.Emit();
+        {
+          auto Diagnostic = Context.diag(CheckName, UseLoc, "%0%1");
+          Diagnostic << Messages[static_cast<unsigned>(Finding.kind)] << Tag;
+          if (UseRange.isValid())
+            Diagnostic << UseRange;
+        }
         for (const Move &M : Moves)
           if (M.Arg->getExprLoc().isValid())
             Context.diag(CheckName, M.Arg->getExprLoc(),
@@ -478,6 +476,47 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
       },
       [&](cir::AllocaOp Alloca) { return Generator.getSourceDecl(Alloca); },
       AnalysisOptions);
+}
+
+void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
+                       ClangTidyContext &Context) {
+  ClangTidyCheck::OptionsView Options(CheckName,
+                                      Context.getOptions().CheckOptions,
+                                      &Context);
+  if (!Options.get("ExperimentMatrix", false)) {
+    cir::UseAfterMoveOptions AnalysisOptions;
+    AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
+    AnalysisOptions.anyPath = Options.get("AnyPath", false);
+    AnalysisOptions.memberUses = Options.get("MemberUses", false);
+    runAnalysis(Generator, AST, Context, AnalysisOptions,
+                Options.get("NonConstMemberUses", false),
+                Options.get("MapSetInsertMoves", false));
+    return;
+  }
+
+  constexpr struct {
+    StringRef Name;
+    unsigned Mask;
+  } Steps[] = {{"0", 0}, {"1", 1}, {"1+2", 3}, {"1+2+3", 7},
+               {"1+2+3+4", 15}, {"1+2+3+4+5", 31}, {"1+3+4+5", 29}};
+  llvm::DenseSet<mlir::Operation *> EmbeddedCases;
+  auto ReportEmbeddedCase = [&](cir::FuncOp Func) {
+    if (!EmbeddedCases.insert(Func).second)
+      return;
+    if (auto File = getFileLocation(Func.getLoc()))
+      llvm::errs() << "CIR experiment embedded-case fallback: "
+                   << File.getFilename().getValue() << ':' << File.getLine()
+                   << ':' << File.getColumn() << '\n';
+  };
+  for (auto [Name, Mask] : Steps) {
+    cir::UseAfterMoveOptions AnalysisOptions;
+    AnalysisOptions.followSwitch = Mask & 1;
+    AnalysisOptions.anyPath = Mask & 2;
+    AnalysisOptions.memberUses = Mask & 4;
+    AnalysisOptions.reportEmbeddedCase = ReportEmbeddedCase;
+    runAnalysis(Generator, AST, Context, AnalysisOptions, Mask & 8, Mask & 16,
+                Name);
+  }
 }
 
 } // namespace clang::tidy::cir_check
