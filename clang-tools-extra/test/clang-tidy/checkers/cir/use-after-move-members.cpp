@@ -7,6 +7,7 @@
 #include <utility>
 
 struct Field {
+  int value;
   void change();
 };
 

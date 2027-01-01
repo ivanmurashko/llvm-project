@@ -275,7 +275,7 @@ static bool isMove(const CallArgument &A, bool mapSetInsertMoves) {
 
 static bool reinitializes(const CallArgument &A, const CXXMethodDecl &Method) {
   if (Method.getOverloadedOperator() == OO_Equal ||
-      Method.hasAttr<attr::Reinitializes>())
+      Method.hasAttr<ReinitializesAttr>())
     return true;
   const CXXRecordDecl *Record = A.Arg ? getStandardClass(A.Arg) : nullptr;
   if (!Record || !Method.getIdentifier())
@@ -356,6 +356,27 @@ static SourceLocation getSourceLocation(mlir::Location Loc,
                                  File.getColumn());
 }
 
+// A get_member carries the field declaration's location. Its first user
+// that actually consumes the address carries the location of the expression.
+static SourceLocation getMemberUseLocation(mlir::Value Address,
+                                           const SourceManager &SM,
+                                           const cir::CIRGenerator &Generator) {
+  SourceLocation First;
+  for (mlir::Operation *User : Address.getUsers()) {
+    SourceLocation Loc;
+    if (mlir::isa<cir::GetMemberOp, cir::CastOp, cir::BaseClassAddrOp>(User))
+      Loc = getMemberUseLocation(User->getResult(0), SM, Generator);
+    else if (const Expr *E = Generator.getSourceExpr(User))
+      Loc = E->getBeginLoc();
+    else
+      Loc = getSourceLocation(User->getLoc(), SM);
+    if (Loc.isValid() && (First.isInvalid() ||
+                         SM.isBeforeInTranslationUnit(Loc, First)))
+      First = Loc;
+  }
+  return First;
+}
+
 static constexpr llvm::StringLiteral CheckName = "cir-use-after-move";
 
 static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
@@ -369,12 +390,13 @@ static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
       Generator.getModule(),
       [&](const cir::UseAfterMoveFinding &Finding) {
         auto Member = Finding.memberAccess;
+        cir::CallOp UseCall = Finding.use.call;
         CallArgument Use;
         const Expr *UseExpr = nullptr;
         SourceRange UseRange;
         SourceLocation UseLoc;
         if (Member) {
-          UseLoc = getSourceLocation(Member.getLoc(), SM);
+          UseLoc = getMemberUseLocation(Member.getResult(), SM, Generator);
         } else {
           Use = getCallArgument(Generator, Finding.use);
           if (!Use.Arg)
@@ -433,10 +455,11 @@ static void runAnalysis(const cir::CIRGenerator &Generator, ASTContext &AST,
               continue;
             return false;
           }
+          mlir::Operation *UseOp = Member ? Member.getOperation()
+                                         : UseCall.getOperation();
           Moves.push_back(
               {MoveArg, (Event.fromEarlierIteration || SameCall) &&
-                            shareLoop(Event.call, Member ? Member.getOperation()
-                                                         : Finding.use.call.getOperation())});
+                            shareLoop(Event.call, UseOp)});
         }
         if (Moves.empty())
           return false;
