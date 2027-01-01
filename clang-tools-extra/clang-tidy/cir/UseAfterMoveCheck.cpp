@@ -218,6 +218,25 @@ static bool mayNotInsert(const CallArgument &A, const CXXMethodDecl &Method) {
   return !A.Param || !isMemberType(Class, "value_type", A.Param->getType());
 }
 
+static bool isMapOrSetInsert(const CallArgument &A,
+                             const CXXMethodDecl &Method) {
+  if (!A.Param || !A.Arg || !Method.getIdentifier() ||
+      (Method.getName() != "emplace" && Method.getName() != "insert"))
+    return false;
+  const CXXRecordDecl *Class = Method.getParent();
+  if (!Class->isInStdNamespace() || !Class->getIdentifier() ||
+      !llvm::is_contained(
+          {"map", "set", "unordered_map", "unordered_set", "multimap",
+           "multiset", "unordered_multimap", "unordered_multiset", "flat_map",
+           "flat_set", "flat_multimap", "flat_multiset"},
+          Class->getName()))
+    return false;
+  const auto *Call = dyn_cast<CallExpr>(A.Arg->IgnoreParenImpCasts());
+  const FunctionDecl *Callee = Call ? Call->getDirectCallee() : nullptr;
+  return Callee && Callee->isInStdNamespace() && Callee->getIdentifier() &&
+         Callee->getName() == "move";
+}
+
 /// Whether a call moves from the object that it receives as `A`, by binding
 /// it to a non-const rvalue reference to a class, which includes calling a
 /// member function with a `&&` qualifier on the object. Some functions pass
@@ -227,7 +246,7 @@ static bool mayNotInsert(const CallArgument &A, const CXXMethodDecl &Method) {
 /// with a `&&` qualifier. An argument that `std::forward` passes on is only
 /// moved from by a move constructor or a move assignment. A move leaves an
 /// object of a trivially copyable class, like a `std::string_view`, unchanged.
-static bool isMove(const CallArgument &A) {
+static bool isMove(const CallArgument &A, bool mapSetInsertMoves) {
   const auto *Method = dyn_cast_or_null<CXXMethodDecl>(A.Callee);
   QualType Type;
   if (A.Param)
@@ -249,7 +268,8 @@ static bool isMove(const CallArgument &A) {
   if (!Name)
     return true;
   if (Method)
-    return !mayNotInsert(A, *Method);
+    return (mapSetInsertMoves && isMapOrSetInsert(A, *Method)) ||
+           !mayNotInsert(A, *Method);
   return !A.Callee->isInStdNamespace() || !Name->isStr("forward_as_tuple");
 }
 
@@ -280,8 +300,9 @@ static bool reinitializes(const CallArgument &A, const CXXMethodDecl &Method) {
 /// about an object of a standard type after a move. Any other call can modify
 /// the object.
 static cir::CallArgumentEffect classify(const CallArgument &A,
-                                        bool nonConstMemberUses) {
-  if (isMove(A))
+                                        bool nonConstMemberUses,
+                                        bool mapSetInsertMoves) {
+  if (isMove(A, mapSetInsertMoves))
     return cir::CallArgumentEffect::Consume;
   const bool SmartPointer = A.Arg && isStandardSmartPointer(A.Arg);
   if (const auto *Method = dyn_cast_or_null<CXXMethodDecl>(A.Callee);
@@ -346,6 +367,7 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
   AnalysisOptions.anyPath = Options.get("AnyPath", false);
   AnalysisOptions.memberUses = Options.get("MemberUses", false);
   const bool NonConstMemberUses = Options.get("NonConstMemberUses", false);
+  const bool MapSetInsertMoves = Options.get("MapSetInsertMoves", false);
   cir::analyzeUseAfterMove(
       Generator.getModule(),
       [&](const cir::UseAfterMoveFinding &Finding) {
@@ -385,7 +407,7 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
           // A member function with a `&&` qualifier often moves only a part
           // of its object, like a getter that moves a member out of it, so
           // calling a different one is not a second move.
-          if (!isMove(M) ||
+          if (!isMove(M, MapSetInsertMoves) ||
               (M.IsObject && Use.IsObject &&
                Finding.kind == cir::UseAfterMoveKind::Move &&
                M.Callee->getCanonicalDecl() != Use.Callee->getCanonicalDecl())) {
@@ -452,7 +474,7 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
       },
       [&](cir::CallOp Call, unsigned Argument) {
         return classify(getCallArgument(Generator, {Call, Argument}),
-                        NonConstMemberUses);
+                        NonConstMemberUses, MapSetInsertMoves);
       },
       [&](cir::AllocaOp Alloca) { return Generator.getSourceDecl(Alloca); },
       AnalysisOptions);
