@@ -10,6 +10,7 @@
 #include "../ClangTidyCheck.h"
 #include "../ClangTidyDiagnosticConsumer.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ParentMapContext.h"
@@ -252,13 +253,34 @@ static bool isMove(const CallArgument &A) {
   return !A.Callee->isInStdNamespace() || !Name->isStr("forward_as_tuple");
 }
 
+static bool reinitializes(const CallArgument &A, const CXXMethodDecl &Method) {
+  if (Method.getOverloadedOperator() == OO_Equal ||
+      Method.hasAttr<attr::Reinitializes>())
+    return true;
+  const CXXRecordDecl *Record = A.Arg ? getStandardClass(A.Arg) : nullptr;
+  if (!Record || !Method.getIdentifier())
+    return false;
+  if (Method.getName() == "reset")
+    return llvm::is_contained(
+        {"unique_ptr", "shared_ptr", "weak_ptr", "optional", "any"},
+        Record->getName());
+  if (Method.getName() == "clear" || Method.getName() == "assign")
+    return llvm::is_contained(
+        {"basic_string", "vector", "deque", "forward_list", "list", "set",
+         "map", "multiset", "multimap", "unordered_set", "unordered_map",
+         "unordered_multiset", "unordered_multimap"},
+        Record->getName());
+  return false;
+}
+
 /// What a call does with the object that it receives as `A`. Dereferencing
 /// the object reads it, even through a non-const operator. A call that takes
 /// the object as const also reads it, but only dereferencing a smart pointer
 /// relies on its value, and some calls only read what the standard specifies
 /// about an object of a standard type after a move. Any other call can modify
 /// the object.
-static cir::CallArgumentEffect classify(const CallArgument &A) {
+static cir::CallArgumentEffect classify(const CallArgument &A,
+                                        bool nonConstMemberUses) {
   if (isMove(A))
     return cir::CallArgumentEffect::Consume;
   const bool SmartPointer = A.Arg && isStandardSmartPointer(A.Arg);
@@ -267,7 +289,8 @@ static cir::CallArgumentEffect classify(const CallArgument &A) {
     const OverloadedOperatorKind Op = Method->getOverloadedOperator();
     if (Op == OO_Arrow || (Op == OO_Star && Method->getNumParams() == 0))
       return cir::CallArgumentEffect::Read;
-    if (Method->isConst())
+    if (Method->isConst() ||
+        (nonConstMemberUses && !reinitializes(A, *Method)))
       return (SmartPointer && Op != OO_Subscript) || readsSpecifiedState(A)
                  ? cir::CallArgumentEffect::Inspect
                  : cir::CallArgumentEffect::Read;
@@ -322,6 +345,7 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
   AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
   AnalysisOptions.anyPath = Options.get("AnyPath", false);
   AnalysisOptions.memberUses = Options.get("MemberUses", false);
+  const bool NonConstMemberUses = Options.get("NonConstMemberUses", false);
   cir::analyzeUseAfterMove(
       Generator.getModule(),
       [&](const cir::UseAfterMoveFinding &Finding) {
@@ -427,7 +451,8 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
         return true;
       },
       [&](cir::CallOp Call, unsigned Argument) {
-        return classify(getCallArgument(Generator, {Call, Argument}));
+        return classify(getCallArgument(Generator, {Call, Argument}),
+                        NonConstMemberUses);
       },
       [&](cir::AllocaOp Alloca) { return Generator.getSourceDecl(Alloca); },
       AnalysisOptions);
