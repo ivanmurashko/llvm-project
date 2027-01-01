@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "UseAfterMoveCheck.h"
+#include "../ClangTidyCheck.h"
 #include "../ClangTidyDiagnosticConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
@@ -292,6 +293,10 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
                        ClangTidyContext &Context) {
   static constexpr llvm::StringLiteral CheckName = "cir-use-after-move";
   const SourceManager &SM = AST.getSourceManager();
+  ClangTidyCheck::OptionsView Options(CheckName, Context.getOptions().CheckOptions,
+                                      &Context);
+  cir::UseAfterMoveOptions AnalysisOptions;
+  AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
   cir::analyzeUseAfterMove(
       Generator.getModule(),
       [&](const cir::UseAfterMoveFinding &Finding) {
@@ -371,7 +376,8 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
       [&](cir::CallOp Call, unsigned Argument) {
         return classify(getCallArgument(Generator, {Call, Argument}));
       },
-      [&](cir::AllocaOp Alloca) { return Generator.getSourceDecl(Alloca); });
+      [&](cir::AllocaOp Alloca) { return Generator.getSourceDecl(Alloca); },
+      AnalysisOptions);
 }
 
 } // namespace clang::tidy::cir_check

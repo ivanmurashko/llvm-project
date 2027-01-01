@@ -89,6 +89,11 @@ enum class CallArgumentEffect {
 using ClassifyCallArgument =
     llvm::function_ref<CallArgumentEffect(cir::CallOp call, unsigned argument)>;
 
+struct UseAfterMoveOptions {
+  bool followSwitch = false;
+  llvm::function_ref<void(cir::FuncOp)> reportEmbeddedCase = nullptr;
+};
+
 /// Find the objects that are used after they were moved from, in each
 /// function defined in `module`, and report each use to `report`. The module
 /// must be the verified output of CIRGen, before any CIR pass. Return true
@@ -129,9 +134,11 @@ using ClassifyCallArgument =
 ///   it, in the first iteration of the loops around it or in all their later
 ///   ones, possibly by a move in an earlier iteration. The analysis gives up
 ///   on the rest of a function with loops nested so deeply that following them
-///   takes too long. It does not follow switches, and the objects that their
-///   code uses are no longer tracked after them. Functions with labels are not
-///   analyzed, since a goto can reach a label from anywhere.
+///   takes too long. Without followSwitch it does not follow switches, and
+///   with it, switches with embedded case labels are still skipped. The objects
+///   that skipped code uses are no longer tracked after it. Functions with
+///   goto labels are not analyzed, since a goto can reach a label from
+///   anywhere.
 /// - Exceptions: a catch handler starts with what holds at every operation in
 ///   the try block that can throw, both before and after it: a call that is
 ///   not nothrow, a throw, a dynamic_cast to a reference, an array new or
@@ -145,7 +152,8 @@ void analyzeUseAfterMove(
     mlir::ModuleOp module,
     llvm::function_ref<bool(const UseAfterMoveFinding &)> report,
     ClassifyCallArgument classify = nullptr,
-    llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable = nullptr);
+    llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable = nullptr,
+    UseAfterMoveOptions options = {});
 
 } // namespace cir
 

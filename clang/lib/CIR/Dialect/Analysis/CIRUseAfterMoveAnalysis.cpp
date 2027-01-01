@@ -277,9 +277,10 @@ public:
   FunctionAnalysis(const mlir::SymbolTable &symbols,
                    llvm::function_ref<bool(const UseAfterMoveFinding &)> report,
                    ClassifyCallArgument classify,
-                   llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable)
+                   llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable,
+                   UseAfterMoveOptions options)
       : symbols(symbols), report(report), classify(classify),
-        isDeclaredVariable(isDeclaredVariable) {}
+        isDeclaredVariable(isDeclaredVariable), options(options) {}
 
   /// Follow the paths through `region` from the current state, which becomes
   /// the state of the paths that fall through it.
@@ -293,6 +294,7 @@ private:
   Exit visitBranches(mlir::Operation *op, mlir::Region &first,
                      mlir::Region &second);
   Exit visitLoop(cir::LoopOpInterface loop);
+  Exit visitSwitch(cir::SwitchOp op);
   /// Follow the body of `op`, and the handlers that catch what it throws.
   Exit visitTry(cir::TryOp op);
   /// An exception can be thrown in state `paths`.
@@ -348,11 +350,14 @@ private:
   llvm::function_ref<bool(const UseAfterMoveFinding &)> report;
   ClassifyCallArgument classify;
   llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable;
+  UseAfterMoveOptions options;
   State state;
   mutable llvm::DenseMap<cir::AllocaOp, Object> referents;
   mutable llvm::DenseMap<std::pair<mlir::Type, mlir::Type>, bool> containment;
   /// The jumps out of the iteration of the innermost loop being followed.
   Jumps *jumps = nullptr;
+  // A break targets the innermost switch or loop, unlike a continue.
+  std::optional<State> *breaks = nullptr;
   /// The states in which the body of the innermost try being followed can
   /// throw.
   std::optional<State> *throws = nullptr;
@@ -437,6 +442,9 @@ Exit FunctionAnalysis::walkOp(mlir::Operation &op) {
     return visitBranches(&op, ternary.getTrueRegion(),
                          ternary.getFalseRegion());
   }
+  if (options.followSwitch)
+    if (auto switchOp = mlir::dyn_cast<cir::SwitchOp>(op))
+      return visitSwitch(switchOp);
   if (auto loop = mlir::dyn_cast<cir::LoopOpInterface>(op))
     return visitLoop(loop);
   if (auto tryOp = mlir::dyn_cast<cir::TryOp>(op))
@@ -450,9 +458,12 @@ Exit FunctionAnalysis::walkOp(mlir::Operation &op) {
   if (mlir::isa<cir::ConditionOp>(op))
     return Exit::FallThrough;
   if (mlir::isa<cir::BreakOp, cir::ContinueOp>(op)) {
-    if (!jumps)
+    auto *target = mlir::isa<cir::BreakOp>(op)
+                       ? breaks
+                       : (jumps ? &jumps->continues : nullptr);
+    if (!target)
       return Exit::Unknown;
-    join(mlir::isa<cir::BreakOp>(op) ? jumps->breaks : jumps->continues, state);
+    join(*target, state);
     return Exit::Ends;
   }
   if (mlir::isa<cir::ReturnOp, cir::UnreachableOp, cir::TrapOp>(op))
@@ -530,6 +541,7 @@ Exit FunctionAnalysis::visitLoop(cir::LoopOpInterface loop) {
     state = std::move(start);
     Jumps iterationJumps;
     llvm::SaveAndRestore saveJumps(jumps, &iterationJumps);
+    llvm::SaveAndRestore saveBreaks(breaks, &iterationJumps.breaks);
     auto evaluateCondition = [&] {
       Exit cond = walk(loop.getCond());
       unknown |= cond == Exit::Unknown;
@@ -600,6 +612,74 @@ Exit FunctionAnalysis::visitLoop(cir::LoopOpInterface loop) {
     return skip(op, entry);
   if (!exits)
     return Exit::Ends;
+  state = std::move(*exits);
+  return Exit::FallThrough;
+}
+
+Exit FunctionAnalysis::visitSwitch(cir::SwitchOp op) {
+  const State entry = state;
+  llvm::SmallVector<cir::CaseOp> cases;
+  const bool simple = op.isSimpleForm(cases);
+  const bool embedded = llvm::any_of(cases, [&](cir::CaseOp label) {
+    return label->getParentOp() != op.getOperation();
+  });
+  if (embedded && options.reportEmbeddedCase)
+    options.reportEmbeddedCase(op->getParentOfType<cir::FuncOp>());
+  if (!simple || embedded)
+    return skip(op, entry);
+
+  cir::CaseOp defaultCase, matchedCase;
+  cir::IntAttr constant;
+  if (auto def = op.getCondition().getDefiningOp<cir::ConstantOp>())
+    constant = mlir::dyn_cast<cir::IntAttr>(def.getValue());
+  for (cir::CaseOp label : cases) {
+    if (label.getKind() == cir::CaseOpKind::Default) {
+      defaultCase = label;
+      continue;
+    }
+    if (!constant)
+      continue;
+    const bool isUnsigned =
+        !mlir::cast<cir::IntType>(constant.getType()).isSigned();
+    auto valueOf = [isUnsigned](mlir::Attribute attr) {
+      return llvm::APSInt(mlir::cast<cir::IntAttr>(attr).getValue(), isUnsigned);
+    };
+    auto values = label.getValue();
+    auto value = valueOf(constant);
+    if (label.getKind() == cir::CaseOpKind::Range
+            ? valueOf(values[0]) <= value && value <= valueOf(values[1])
+            : llvm::any_of(values, [&](mlir::Attribute attr) {
+                return valueOf(attr) == value;
+              }))
+      matchedCase = label;
+  }
+  if (!matchedCase)
+    matchedCase = defaultCase;
+
+  std::optional<State> fallthrough, exits;
+  llvm::SaveAndRestore saveBreaks(breaks, &exits);
+  if (!defaultCase && (!constant || !matchedCase))
+    exits = entry;
+  for (cir::CaseOp label : cases) {
+    if (!constant || label == matchedCase)
+      join(fallthrough, entry);
+    if (!fallthrough)
+      continue;
+    state = std::move(*fallthrough);
+    fallthrough.reset();
+    Exit exit = walk(label.getCaseRegion());
+    if (exit == Exit::Unknown)
+      return skip(op, entry);
+    if (exit == Exit::FallThrough) {
+      state.dropValuesOf(label);
+      fallthrough = std::move(state);
+    }
+  }
+  if (fallthrough)
+    join(exits, std::move(*fallthrough));
+  if (!exits)
+    return Exit::Ends;
+  exits->dropValuesOf(op);
   state = std::move(*exits);
   return Exit::FallThrough;
 }
@@ -1196,7 +1276,8 @@ void cir::analyzeUseAfterMove(
     mlir::ModuleOp module,
     llvm::function_ref<bool(const UseAfterMoveFinding &)> report,
     ClassifyCallArgument classify,
-    llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable) {
+    llvm::function_ref<bool(cir::AllocaOp)> isDeclaredVariable,
+    UseAfterMoveOptions options) {
   const mlir::SymbolTable symbols(module);
   for (auto func : module.getOps<cir::FuncOp>()) {
     // A goto can reach a label from anywhere in the function.
@@ -1204,7 +1285,7 @@ void cir::analyzeUseAfterMove(
         func.walk([](cir::LabelOp) { return mlir::WalkResult::interrupt(); })
             .wasInterrupted())
       continue;
-    FunctionAnalysis(symbols, report, classify, isDeclaredVariable)
+    FunctionAnalysis(symbols, report, classify, isDeclaredVariable, options)
         .walk(func.getBody());
   }
 }
