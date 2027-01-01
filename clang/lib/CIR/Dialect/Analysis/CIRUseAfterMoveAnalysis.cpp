@@ -339,7 +339,8 @@ private:
 
   const Moves *findMoves(Object object) const;
   /// Report `use` if `object` is moved-from. Return whether to forget it.
-  bool reportUse(Object object, UseAfterMoveEvent use, UseAfterMoveKind kind);
+  bool reportUse(Object object, UseAfterMoveEvent use, UseAfterMoveKind kind,
+                 cir::GetMemberOp memberAccess = nullptr);
   /// Record that `move` moved from `source` into `destination`.
   void recordMove(Object source, UseAfterMoveEvent move, Object destination);
   /// `call` receives the objects that its arguments from `first` on refer
@@ -962,7 +963,8 @@ void FunctionAnalysis::forget(Object object) {
     return;
   }
   // A write to a member also changes the whole variable.
-  it->second.erase(std::nullopt);
+  if (!options.memberUses)
+    it->second.erase(std::nullopt);
   it->second.erase(object.memberIndex);
   if (it->second.empty())
     state.moves.erase(it);
@@ -1002,11 +1004,14 @@ const Moves *FunctionAnalysis::findMoves(Object object) const {
 }
 
 bool FunctionAnalysis::reportUse(Object object, UseAfterMoveEvent use,
-                                 UseAfterMoveKind kind) {
+                                 UseAfterMoveKind kind,
+                                 cir::GetMemberOp memberAccess) {
   const Moves *moves = findMoves(object);
   if (!moves)
     return false;
-  auto compatible = [&](UseAfterMoveEvent move) { return overlap(move, use); };
+  auto compatible = [&](UseAfterMoveEvent move) {
+    return memberAccess || overlap(move, use);
+  };
   const bool wholeObjectMove =
       kind == UseAfterMoveKind::Move &&
       !getBase(use.call.getArgOperand(use.argument));
@@ -1026,11 +1031,13 @@ bool FunctionAnalysis::reportUse(Object object, UseAfterMoveEvent use,
       return false;
     reaching.append(*moves);
   }
-  std::pair<mlir::Operation *, unsigned> key{use.call, use.argument};
+  std::pair<mlir::Operation *, unsigned> key{
+      memberAccess ? memberAccess.getOperation() : use.call.getOperation(),
+      use.argument};
   if (!reporting || reported.contains(key))
     return true;
   if (!report({std::move(reaching), use, kind, object.variable,
-               object.memberIndex}))
+               object.memberIndex, memberAccess}))
     return false;
   reported.insert(key);
   return true;
@@ -1285,6 +1292,14 @@ void FunctionAnalysis::visit(mlir::Operation &op) {
     // A trivial copy says nothing about the value category of its source.
     forget(identify(copy.getDst()));
   } else if (auto member = mlir::dyn_cast<cir::GetMemberOp>(op)) {
+    // Evaluating a field accesses the object even if the resulting address
+    // is used to write the field. Only replacing the object reinitializes it.
+    if (options.memberUses) {
+      Object base = identify(member.getAddr());
+      if (base && !base.memberIndex &&
+          reportUse(base, {nullptr, 0}, UseAfterMoveKind::Call, member))
+        forget(base);
+    }
     // A member the analysis cannot name could be written to unnoticed.
     if (!identify(member.getResult()))
       escape(member.getAddr());

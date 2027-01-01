@@ -13,6 +13,7 @@
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ParentMapContext.h"
+#include "clang/Basic/FileManager.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/CIR/CIRGenerator.h"
 #include "clang/CIR/Dialect/Analysis/CIRUseAfterMoveAnalysis.h"
@@ -281,12 +282,34 @@ static cir::CallArgumentEffect classify(const CallArgument &A) {
 }
 
 /// Whether one loop contains both the move and the use.
-static bool shareLoop(cir::CallOp Move, cir::CallOp Use) {
+static bool shareLoop(cir::CallOp Move, mlir::Operation *Use) {
   for (mlir::Operation *Parent = Move->getParentOp(); Parent;
        Parent = Parent->getParentOp())
     if (mlir::isa<cir::LoopOpInterface>(Parent) && Parent->isAncestor(Use))
       return true;
   return false;
+}
+
+static mlir::FileLineColLoc getFileLocation(mlir::Location Loc) {
+  if (auto Fused = mlir::dyn_cast<mlir::FusedLoc>(Loc))
+    for (mlir::Location Part : Fused.getLocations())
+      if (auto File = getFileLocation(Part))
+        return File;
+  return mlir::dyn_cast<mlir::FileLineColLoc>(Loc);
+}
+
+static SourceLocation getSourceLocation(mlir::Location Loc,
+                                        const SourceManager &SM) {
+  auto File = getFileLocation(Loc);
+  if (!File)
+    return {};
+  auto Entry = SM.getFileManager().getFileRef(File.getFilename().getValue());
+  if (!Entry) {
+    llvm::consumeError(Entry.takeError());
+    return {};
+  }
+  return SM.translateFileLineCol(&Entry->getFileEntry(), File.getLine(),
+                                 File.getColumn());
 }
 
 void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
@@ -298,22 +321,34 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
   cir::UseAfterMoveOptions AnalysisOptions;
   AnalysisOptions.followSwitch = Options.get("FollowSwitch", false);
   AnalysisOptions.anyPath = Options.get("AnyPath", false);
+  AnalysisOptions.memberUses = Options.get("MemberUses", false);
   cir::analyzeUseAfterMove(
       Generator.getModule(),
       [&](const cir::UseAfterMoveFinding &Finding) {
-        const CallArgument Use = getCallArgument(Generator, Finding.use);
-        if (!Use.Arg)
-          return false;
-        // A smart pointer is null after a move: copying or moving it again
-        // does not rely on what it pointed to.
-        if (Finding.kind != cir::UseAfterMoveKind::Call &&
-            ((!Use.Param && !Use.IsObject) || isStandardSmartPointer(Use.Arg)))
-          return false;
-
-        const Expr *UseExpr = getFullExpr(Use.Call, AST);
-        const Expr *UseArg = Use.Arg->IgnoreParenImpCasts();
-        const SourceLocation UseLoc = UseArg->getExprLoc();
-        if (UseLoc.isInvalid() || !UseExpr)
+        auto Member = Finding.memberAccess;
+        CallArgument Use;
+        const Expr *UseExpr = nullptr;
+        SourceRange UseRange;
+        SourceLocation UseLoc;
+        if (Member) {
+          UseLoc = getSourceLocation(Member.getLoc(), SM);
+        } else {
+          Use = getCallArgument(Generator, Finding.use);
+          if (!Use.Arg)
+            return false;
+          // A smart pointer is null after a move: copying or moving it again
+          // does not rely on what it pointed to.
+          if (Finding.kind != cir::UseAfterMoveKind::Call &&
+              ((!Use.Param && !Use.IsObject) || isStandardSmartPointer(Use.Arg)))
+            return false;
+          UseExpr = getFullExpr(Use.Call, AST);
+          if (!UseExpr)
+            return false;
+          const Expr *UseArg = Use.Arg->IgnoreParenImpCasts();
+          UseLoc = UseArg->getExprLoc();
+          UseRange = UseArg->getSourceRange();
+        }
+        if (UseLoc.isInvalid())
           return false;
 
         struct Move {
@@ -336,7 +371,10 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
           }
           const bool SameCall = Event.call == Finding.use.call;
           const Expr *MoveExpr = getFullExpr(M.Call, AST);
-          if (!MoveExpr || (MoveExpr == UseExpr && !SameCall)) {
+          if (!MoveExpr || (MoveExpr == UseExpr && !SameCall) ||
+              (Member &&
+               SM.isPointWithin(UseLoc, SM.getExpansionLoc(MoveExpr->getBeginLoc()),
+                                SM.getExpansionLoc(MoveExpr->getEndLoc())))) {
             if (AnalysisOptions.anyPath)
               continue;
             return false;
@@ -344,7 +382,7 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
           const Expr *MoveArg = M.Arg->IgnoreParenImpCasts();
           // A macro whose body both moves and uses leaves nothing to fix at
           // the place where it is used, unlike code passed to it as arguments.
-          if (!SameCall && SM.isMacroBodyExpansion(M.Call->getExprLoc()) &&
+          if (!Member && !SameCall && SM.isMacroBodyExpansion(M.Call->getExprLoc()) &&
               SM.isMacroBodyExpansion(Use.Call->getExprLoc()) &&
               SM.getExpansionLoc(M.Call->getExprLoc()) ==
                   SM.getExpansionLoc(Use.Call->getExprLoc())) {
@@ -354,7 +392,8 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
           }
           Moves.push_back(
               {MoveArg, (Event.fromEarlierIteration || SameCall) &&
-                            shareLoop(Event.call, Finding.use.call)});
+                            shareLoop(Event.call, Member ? Member.getOperation()
+                                                         : Finding.use.call.getOperation())});
         }
         if (Moves.empty())
           return false;
@@ -371,9 +410,11 @@ void checkUseAfterMove(const cir::CIRGenerator &Generator, ASTContext &AST,
         static constexpr llvm::StringLiteral Messages[] = {
             "copy of a moved-from object", "move from a moved-from object",
             "use of a moved-from object"};
-        Context.diag(CheckName, UseLoc,
-                     Messages[static_cast<unsigned>(Finding.kind)])
-            << UseArg->getSourceRange();
+        auto Diagnostic = Context.diag(
+            CheckName, UseLoc, Messages[static_cast<unsigned>(Finding.kind)]);
+        if (UseRange.isValid())
+          Diagnostic << UseRange;
+        Diagnostic.Emit();
         for (const Move &M : Moves)
           if (M.Arg->getExprLoc().isValid())
             Context.diag(CheckName, M.Arg->getExprLoc(),

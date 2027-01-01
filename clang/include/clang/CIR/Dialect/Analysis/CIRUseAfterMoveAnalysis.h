@@ -68,6 +68,8 @@ struct UseAfterMoveFinding {
   /// The index of the member of `variable` that is the object, as used by
   /// cir.get_member, or none if the object is the whole variable.
   std::optional<unsigned> memberIndex;
+  /// For a data member access, the address computation instead of a call.
+  cir::GetMemberOp memberAccess = nullptr;
 };
 
 /// What a call does with an object that it receives as an argument.
@@ -92,6 +94,7 @@ using ClassifyCallArgument =
 struct UseAfterMoveOptions {
   bool followSwitch = false;
   bool anyPath = false;
+  bool memberUses = false;
   llvm::function_ref<void(cir::FuncOp)> reportEmbeddedCase = nullptr;
 };
 
